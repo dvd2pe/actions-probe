@@ -1,0 +1,30 @@
+name: 2Night runner preflight
+on:
+  push:
+    branches: [2night-runner-preflight-20261130]
+    paths: ['.github/workflows/2night-runner-preflight.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  runner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Verify Linux Python and browser availability
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -s
+          python3 --version
+          node --version
+          command -v google-chrome || command -v chromium
+          echo 'RUNNER_PREFLIGHT_OK'
+      - name: Render synthetic HTML only
+        shell: bash
+        run: |
+          set -euo pipefail
+          browser="$(command -v google-chrome || command -v chromium)"
+          printf '<html><body><canvas id="c" width="64" height="64"></canvas><script>document.getElementById("c").getContext("2d").fillRect(0,0,32,32);document.body.dataset.ready="yes";</script></body></html>' > "$RUNNER_TEMP/fixture.html"
+          "$browser" --headless --disable-gpu --no-sandbox --disable-dev-shm-usage --dump-dom "file://$RUNNER_TEMP/fixture.html" > "$RUNNER_TEMP/fixture.out"
+          grep -q 'data-ready="yes"' "$RUNNER_TEMP/fixture.out"
+          echo 'SYNTHETIC_BROWSER_OK'
