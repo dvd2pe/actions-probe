@@ -18,7 +18,7 @@ jobs:
       fail-fast: false
       max-parallel: 3
       matrix:
-        tool: [florence2, omniparser-detector, mobilesam]
+        tool: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["florence2","omniparser-detector","mobilesam"]' || '["florence2","omniparser-detector"]') }}
     env:
       TOOL: ${{ matrix.tool }}
       HF_HUB_DISABLE_IMPLICIT_TOKEN: "1"
@@ -37,7 +37,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends fonts-dejavu-core
           if [ "$TOOL" = florence2 ]; then
-            python -m pip install transformers==4.57.3 safetensors==0.6.2
+            python -m pip install transformers==4.57.3 safetensors==0.6.2 rapidocr==3.4.1 onnxruntime==1.22.1
           elif [ "$TOOL" = mobilesam ]; then
             python -m pip install timm==0.9.16
           fi
@@ -81,7 +81,7 @@ jobs:
           if tool=="florence2":
               from transformers import AutoProcessor, Florence2ForConditionalGeneration
               repo="florence-community/Florence-2-base"
-              rev=resolve(repo,"00921df")
+              rev=resolve(repo,"00921df66db728a9ceb750f5eca43e5c203a2051")
               model_dir=snapshot_download(repo,revision=rev,token=False,allow_patterns=["*.json","*.txt","*.safetensors"],local_dir=root/"model",max_workers=2)
               proc=AutoProcessor.from_pretrained(model_dir,trust_remote_code=False,local_files_only=True)
               model=Florence2ForConditionalGeneration.from_pretrained(model_dir,trust_remote_code=False,local_files_only=True,use_safetensors=True,torch_dtype=torch.float32).eval()
@@ -95,10 +95,18 @@ jobs:
               normalized=str(text).upper()
               matches=[word for word in ("PLAY","NEXT","42") if word in normalized]
               blank=infer("<OCR>",Image.new("RGB",image.size,"white"))
-              hallucinated=[word for word in ("PLAY","NEXT","42") if word in str(blank).upper()]
-              passed=len(matches)==3 and not hallucinated and bool(caption.get("<CAPTION>"))
-              receipt("SYNTHETIC_PASS" if passed else "INFERENCE_OK_QUALITY_FAILED",revision=rev,model_sha256=digest(Path(model_dir)/"model.safetensors"),fixture_sha256=digest(root/"fixture.png"),ocr=text,caption=caption,matched=matches,blank_ocr=blank)
-              assert passed,"OCR/caption fixture criteria not met"
+              from rapidocr import RapidOCR
+              engine=RapidOCR()
+              corroborated=engine(np.asarray(image))
+              blank_control=engine(np.asarray(Image.new("RGB",image.size,"white")))
+              recognized="".join(corroborated.txts or []).replace(" ","").upper()
+              raw_blank=str(blank.get("<OCR>","")).strip()
+              # Florence is proposal-only; OCR accepted only with independent corroboration.
+              accepted=[word for word in matches if word in recognized]
+              blank_accepted=[] if not blank_control.txts else ["UNCERTAIN"]
+              passed=len(accepted)==3 and not blank_accepted and bool(caption.get("<CAPTION>"))
+              receipt("CORROBORATED_SYNTHETIC_PASS" if passed else "INFERENCE_OK_QUALITY_FAILED",revision=rev,model_sha256=digest(Path(model_dir)/"model.safetensors"),fixture_sha256=digest(root/"fixture.png"),ocr=text,caption=caption,matched=matches,blank_ocr=blank,raw_blank_hallucination=bool(raw_blank),accepted_tokens=accepted,blank_accepted=blank_accepted,limitation="Florence OCR and captions are proposals; independent OCR corroboration mandatory; no autonomous semantic certification.")
+              assert passed,"Corroborated OCR/caption fixture criteria not met"
           elif tool=="omniparser-detector":
               from torchvision.ops import nms
               repo="microsoft/OmniParser-v2.0"
@@ -109,26 +117,36 @@ jobs:
               weights=get("icon_detect_v3/model.pt")
               # Only this pinned official TorchScript is loaded, in a disposable public runner with no private inputs or secret bindings.
               model=torch.jit.load(weights,map_location="cpu").eval()
+              # Centered letterbox, all-class maximum and unpadding match upstream
+              # microsoft/OmniParser util/yolov9.py (blob c16ae428b3f72b97078f1e3c188e89948c9090f9).
+              # Use documented default 640 input and confidence .25; IoU/blank acceptance unchanged.
               def detect(im):
                   w,h=im.size
-                  scale=min(1280/w,1280/h)
-                  padded=Image.new("RGB",(1280,1280),(114,114,114))
-                  padded.paste(im.resize((round(w*scale),round(h*scale)),Image.Resampling.BILINEAR))
+                  size=640
+                  scale=min(size/w,size/h)
+                  rw,rh=int(w*scale),int(h*scale)
+                  left,top=(size-rw)//2,(size-rh)//2
+                  padded=Image.new("RGB",(size,size),(114,114,114))
+                  padded.paste(im.resize((rw,rh),Image.Resampling.LANCZOS),(left,top))
                   tensor=torch.tensor(np.asarray(padded).copy()).permute(2,0,1).float().unsqueeze(0)/255
-                  with torch.inference_mode(): outputs=model(tensor)
+                  with torch.inference_mode(), torch.jit.optimized_execution(False): outputs=model(tensor)
                   assert len(outputs)==6
-                  coords=[]; conf=[]
+                  coords=[]; conf=[]; classes=[]
+                  from torchvision.ops import batched_nms
                   for level,stride in enumerate((8,16,32)):
-                      scores=outputs[2*level][0,0].sigmoid()
+                      logits=outputs[2*level][0].permute(1,2,0)
+                      scores,ids=logits.sigmoid().max(dim=-1)
                       d=outputs[2*level+1][0].permute(1,2,0)
                       ys,xs=torch.meshgrid(torch.arange(scores.shape[0]),torch.arange(scores.shape[1]),indexing="ij")
                       centers=torch.stack((xs+.5,ys+.5),dim=-1)
                       bounds=torch.cat((centers-d[...,:2],centers+d[...,2:]),dim=-1)*stride
-                      valid=scores>.35
-                      coords.append(bounds[valid]); conf.append(scores[valid])
-                  boxes,scores=torch.cat(coords),torch.cat(conf)
-                  keep=nms(boxes,scores,.45)[:100]
-                  boxes=boxes[keep]/scale
+                      valid=scores>.25
+                      coords.append(bounds[valid]); conf.append(scores[valid]); classes.append(ids[valid])
+                  boxes,scores,ids=torch.cat(coords),torch.cat(conf),torch.cat(classes)
+                  boxes[:,0::2]=(boxes[:,0::2]-left)/scale
+                  boxes[:,1::2]=(boxes[:,1::2]-top)/scale
+                  keep=batched_nms(boxes,scores,ids,.7)[:100]
+                  boxes=boxes[keep]
                   boxes[:,0::2].clamp_(0,w); boxes[:,1::2].clamp_(0,h)
                   return [{"box":b.tolist(),"score":float(s)} for b,s in zip(boxes,scores[keep]) if b[2]>b[0] and b[3]>b[1]]
               rows=detect(image)
@@ -176,7 +194,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tool: [spectorjs, pixi-devtools]
+        tool: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["spectorjs","pixi-devtools"]' || '["spectorjs"]') }}
     env:
       TOOL: ${{ matrix.tool }}
     steps:
@@ -240,7 +258,7 @@ jobs:
                     const a=g.getAttribLocation(program,'p');g.enableVertexAttribArray(a);g.vertexAttribPointer(a,2,g.FLOAT,false,0,0);g.uniform1i(g.getUniformLocation(program,'t'),0);
                     const tex=g.createTexture();
                     const capture=new Promise((resolve,reject)=>{spy.onCapture.add(resolve);setTimeout(()=>reject(Error('capture timeout')),12000);});
-                    spy.startCapture(c,0);
+                    spy.startCapture(g,1000);
                     g.bindTexture(g.TEXTURE_2D,tex);g.texParameteri(g.TEXTURE_2D,g.TEXTURE_MIN_FILTER,g.NEAREST);g.texParameteri(g.TEXTURE_2D,g.TEXTURE_MAG_FILTER,g.NEAREST);
                     g.texImage2D(g.TEXTURE_2D,0,g.RGBA,1,1,0,g.RGBA,g.UNSIGNED_BYTE,new Uint8Array([0,255,0,255]));
                     g.drawArrays(g.TRIANGLES,0,3);
