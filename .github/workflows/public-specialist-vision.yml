@@ -1,0 +1,260 @@
+name: Public specialist vision and rendering fixtures
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/public-specialist-vision.yml'
+permissions:
+  contents: read
+concurrency:
+  group: public-specialist-vision
+  cancel-in-progress: true
+jobs:
+  vision:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        tool: [florence2, omniparser-detector, mobilesam]
+    env:
+      TOOL: ${{ matrix.tool }}
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: "1"
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      PIP_NO_CACHE_DIR: "1"
+      OMP_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install CPU dependencies
+        run: |
+          python -m pip install torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install Pillow==11.3.0 numpy==2.2.6 huggingface_hub==0.34.4
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends fonts-dejavu-core
+          if [ "$TOOL" = florence2 ]; then
+            python -m pip install transformers==4.57.3 safetensors==0.6.2
+          elif [ "$TOOL" = mobilesam ]; then
+            python -m pip install timm==0.9.16
+          fi
+      - name: Synthetic inference and measurable receipt
+        run: |
+          python - <<'PY'
+          import hashlib, json, os, re, time, resource, subprocess
+          from pathlib import Path
+          import numpy as np
+          import torch
+          from PIL import Image, ImageDraw, ImageFont
+          from huggingface_hub import HfApi, hf_hub_download, snapshot_download
+          torch.set_num_threads(2)
+          torch.set_num_interop_threads(1)
+          tool=os.environ["TOOL"]
+          root=Path(os.environ["RUNNER_TEMP"])/"vision-fixture"
+          root.mkdir()
+          started=time.monotonic()
+          def digest(path):
+              with open(path,"rb") as f: return hashlib.file_digest(f,"sha256").hexdigest()
+          def iou(a,b):
+              x=max(0,min(a[2],b[2])-max(a[0],b[0]))
+              y=max(0,min(a[3],b[3])-max(a[1],b[1]))
+              intersection=x*y
+              return intersection/max(1,(a[2]-a[0])*(a[3]-a[1])+(b[2]-b[0])*(b[3]-b[1])-intersection)
+          def resolve(repo,revision):
+              sha=HfApi(token=False).model_info(repo,revision=revision,token=False).sha
+              assert re.fullmatch(r"[a-f0-9]{40}",sha) and sha.startswith(revision)
+              return sha
+          def receipt(status,**data):
+              print(json.dumps({"tool":tool,"status":status,"scope":"public synthetic only","gate_promotions":[],"seconds":round(time.monotonic()-started,2),"peak_rss_kib":resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,"torch":torch.__version__,**data},sort_keys=True),flush=True)
+          font=ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",48)
+          image=Image.new("RGB",(640,360),"#f3f5f8")
+          draw=ImageDraw.Draw(image)
+          draw.rounded_rectangle((70,100,310,175),radius=10,fill="#195bcb")
+          draw.text((92,109),"PLAY",font=font,fill="white")
+          draw.rounded_rectangle((70,220,310,295),radius=10,fill="#287a42")
+          draw.text((92,229),"NEXT",font=font,fill="white")
+          draw.text((370,100),"42",font=font,fill="black")
+          image.save(root/"fixture.png")
+          if tool=="florence2":
+              from transformers import AutoProcessor, Florence2ForConditionalGeneration
+              repo="florence-community/Florence-2-base"
+              rev=resolve(repo,"00921df")
+              model_dir=snapshot_download(repo,revision=rev,token=False,allow_patterns=["*.json","*.txt","*.safetensors"],local_dir=root/"model",max_workers=2)
+              proc=AutoProcessor.from_pretrained(model_dir,trust_remote_code=False,local_files_only=True)
+              model=Florence2ForConditionalGeneration.from_pretrained(model_dir,trust_remote_code=False,local_files_only=True,use_safetensors=True,torch_dtype=torch.float32).eval()
+              def infer(task,im):
+                  inputs=proc(text=task,images=im,return_tensors="pt")
+                  with torch.inference_mode(): ids=model.generate(**inputs,max_new_tokens=96,num_beams=1,do_sample=False)
+                  raw=proc.batch_decode(ids,skip_special_tokens=False)[0]
+                  return proc.post_process_generation(raw,task=task,image_size=im.size)
+              text=infer("<OCR>",image)
+              caption=infer("<CAPTION>",image)
+              normalized=str(text).upper()
+              matches=[word for word in ("PLAY","NEXT","42") if word in normalized]
+              blank=infer("<OCR>",Image.new("RGB",image.size,"white"))
+              hallucinated=[word for word in ("PLAY","NEXT","42") if word in str(blank).upper()]
+              passed=len(matches)==3 and not hallucinated and bool(caption.get("<CAPTION>"))
+              receipt("SYNTHETIC_PASS" if passed else "INFERENCE_OK_QUALITY_FAILED",revision=rev,model_sha256=digest(Path(model_dir)/"model.safetensors"),fixture_sha256=digest(root/"fixture.png"),ocr=text,caption=caption,matched=matches,blank_ocr=blank)
+              assert passed,"OCR/caption fixture criteria not met"
+          elif tool=="omniparser-detector":
+              from torchvision.ops import nms
+              repo="microsoft/OmniParser-v2.0"
+              rev=resolve(repo,"9db5ab1e17f2c5182bf0c019cb237127348f3d3b")
+              def get(name):return hf_hub_download(repo,name,revision=rev,token=False,local_dir=root/"model")
+              license_file=get("icon_detect_v3/LICENSE")
+              assert "MIT License" in Path(license_file).read_text()
+              weights=get("icon_detect_v3/model.pt")
+              # Only this pinned official TorchScript is loaded, in a disposable public runner with no private inputs or secret bindings.
+              model=torch.jit.load(weights,map_location="cpu").eval()
+              def detect(im):
+                  w,h=im.size
+                  scale=min(1280/w,1280/h)
+                  padded=Image.new("RGB",(1280,1280),(114,114,114))
+                  padded.paste(im.resize((round(w*scale),round(h*scale)),Image.Resampling.BILINEAR))
+                  tensor=torch.tensor(np.asarray(padded).copy()).permute(2,0,1).float().unsqueeze(0)/255
+                  with torch.inference_mode(): outputs=model(tensor)
+                  assert len(outputs)==6
+                  coords=[]; conf=[]
+                  for level,stride in enumerate((8,16,32)):
+                      scores=outputs[2*level][0,0].sigmoid()
+                      d=outputs[2*level+1][0].permute(1,2,0)
+                      ys,xs=torch.meshgrid(torch.arange(scores.shape[0]),torch.arange(scores.shape[1]),indexing="ij")
+                      centers=torch.stack((xs+.5,ys+.5),dim=-1)
+                      bounds=torch.cat((centers-d[...,:2],centers+d[...,2:]),dim=-1)*stride
+                      valid=scores>.35
+                      coords.append(bounds[valid]); conf.append(scores[valid])
+                  boxes,scores=torch.cat(coords),torch.cat(conf)
+                  keep=nms(boxes,scores,.45)[:100]
+                  boxes=boxes[keep]/scale
+                  boxes[:,0::2].clamp_(0,w); boxes[:,1::2].clamp_(0,h)
+                  return [{"box":b.tolist(),"score":float(s)} for b,s in zip(boxes,scores[keep]) if b[2]>b[0] and b[3]>b[1]]
+              rows=detect(image)
+              targets=[(70,100,310,175),(70,220,310,295)]
+              scores=[max([iou(t,r["box"]) for r in rows],default=0) for t in targets]
+              blank=detect(Image.new("RGB",image.size,"white"))
+              passed=min(scores)>=.5 and len(blank)==0
+              receipt("DETECTOR_SYNTHETIC_PASS" if passed else "DETECTOR_INFERENCE_OK_QUALITY_FAILED",revision=rev,model_sha256=digest(weights),fixture_sha256=digest(root/"fixture.png"),best_ious=scores,blank_count=len(blank),detections=rows,limitation="Detector only; OmniParser icon caption pipeline and actual hitboxes not qualified.")
+              assert passed,"Detector IoU or blank criterion not met"
+          else:
+              rev="f706ad9c4eb7f219c00d9050e46328518ffb65d2"
+              source=root/"source"
+              source.mkdir()
+              subprocess.run(["git","init",str(source)],check=True)
+              subprocess.run(["git","-C",str(source),"fetch","--depth=1","https://github.com/ChaoningZhang/MobileSAM.git",rev],check=True,timeout=180)
+              subprocess.run(["git","-C",str(source),"checkout","--detach","FETCH_HEAD"],check=True)
+              assert subprocess.check_output(["git","-C",str(source),"rev-parse","HEAD"],text=True).strip()==rev
+              assert (source/"LICENSE").is_file()
+              import sys
+              sys.path.insert(0,str(source))
+              from mobile_sam import sam_model_registry, SamPredictor
+              weights=source/"weights/mobile_sam.pt"
+              model=sam_model_registry["vit_t"](checkpoint=None)
+              model.load_state_dict(torch.load(weights,map_location="cpu",weights_only=True),strict=True)
+              model.eval()
+              im=Image.new("RGB",(512,384),"#e2e8ef")
+              d=ImageDraw.Draw(im); d.ellipse((140,80,370,310),fill="#d02232")
+              expected=np.zeros((384,512),dtype=bool)
+              expected=np.asarray(im)[:,:,0]==208
+              im.save(root/"fixture.png")
+              predictor=SamPredictor(model)
+              predictor.set_image(np.asarray(im))
+              with torch.inference_mode():
+                  masks,confidence,_=predictor.predict(point_coords=np.array([[255,195],[40,40]]),point_labels=np.array([1,0]),box=np.array([135,75,375,315]),multimask_output=True)
+              scores=[float(np.logical_and(m,expected).sum()/max(1,np.logical_or(m,expected).sum())) for m in masks]
+              best=int(np.argmax(confidence))
+              passed=scores[best]>=.8 and not bool(masks[best,40,40]) and bool(masks[best,195,255])
+              receipt("SYNTHETIC_PASS" if passed else "INFERENCE_OK_QUALITY_FAILED",revision=rev,model_sha256=digest(weights),fixture_sha256=digest(root/"fixture.png"),mask_ious=scores,selected=best,confidence=confidence.tolist(),limitation="Prompted segmentation, not automatic UI identification.")
+              assert passed,"Mask IoU or point constraint failed"
+          PY
+  rendering:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        tool: [spectorjs, pixi-devtools]
+    env:
+      TOOL: ${{ matrix.tool }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Browser fixture
+        run: |
+          python -m pip install playwright==1.55.0
+          python -m playwright install --with-deps chromium
+          cd "$RUNNER_TEMP"
+          mkdir graphics-test
+          cd graphics-test
+          npm init -y >/dev/null
+          if [ "$TOOL" = spectorjs ]; then
+            npm install --ignore-scripts --no-audit --no-fund spectorjs@0.9.33
+          else
+            npm install --ignore-scripts --no-audit --no-fund @pixi/devtools@2.0.1 pixi.js@8.6.6 esbuild@0.25.0
+            cat > entry.js <<'JS'
+          import * as PIXI from 'pixi.js';
+          import {initDevtools} from '@pixi/devtools';
+          window.runFixture=async()=>{
+            const app=new PIXI.Application();
+            await app.init({width:160,height:120,preference:'webgl',background:0x000000});
+            document.body.appendChild(app.canvas);
+            app.stop();
+            const c=document.createElement('canvas');c.width=16;c.height=8;
+            const ctx=c.getContext('2d');ctx.fillStyle='#ff0000';ctx.fillRect(0,0,8,8);ctx.fillStyle='#00ff00';ctx.fillRect(8,0,8,8);
+            const base=PIXI.Texture.from(c);
+            const tex=new PIXI.Texture({source:base.source,frame:new PIXI.Rectangle(8,0,8,8)});
+            const s=new PIXI.Sprite(tex);s.label='known-sprite';s.position.set(30,40);s.scale.set(2);app.stage.addChild(s);
+            await initDevtools({app,pixi:PIXI});
+            app.renderer.render(app.stage);
+            const b=s.getBounds();
+            return {registered:window.__PIXI_DEVTOOLS__?.app===app,children:app.stage.children.map(x=>x.label),frame:[tex.frame.x,tex.frame.y,tex.frame.width,tex.frame.height],bounds:[b.x,b.y,b.width,b.height]};
+          };
+          JS
+            npx --no-install esbuild entry.js --bundle --platform=browser --outfile=fixture.js
+          fi
+          sha256sum package-lock.json
+          python - <<'PY'
+          import json,os,hashlib
+          from playwright.sync_api import sync_playwright
+          tool=os.environ["TOOL"]
+          with sync_playwright() as p:
+              b=p.chromium.launch(args=["--enable-unsafe-swiftshader"])
+              page=b.new_page()
+              page.set_content("<html><body></body></html>")
+              if tool=="spectorjs":
+                  page.add_script_tag(path="node_modules/spectorjs/dist/spector.bundle.js")
+                  result=page.evaluate("""async()=> {
+                    const spy=new SPECTOR.Spector();spy.spyCanvases();
+                    const c=document.createElement('canvas');c.width=c.height=32;document.body.appendChild(c);
+                    const g=c.getContext('webgl',{preserveDrawingBuffer:true});if(!g)throw Error('WebGL missing');
+                    const shader=(type,src)=>{const s=g.createShader(type);g.shaderSource(s,src);g.compileShader(s);if(!g.getShaderParameter(s,g.COMPILE_STATUS))throw Error(g.getShaderInfoLog(s));return s;};
+                    const program=g.createProgram();
+                    g.attachShader(program,shader(g.VERTEX_SHADER,'attribute vec2 p;void main(){gl_Position=vec4(p,0.,1.);}'));
+                    g.attachShader(program,shader(g.FRAGMENT_SHADER,'precision mediump float;uniform sampler2D t;void main(){gl_FragColor=texture2D(t,vec2(.5));}'));
+                    g.linkProgram(program);g.useProgram(program);
+                    const buf=g.createBuffer();g.bindBuffer(g.ARRAY_BUFFER,buf);g.bufferData(g.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),g.STATIC_DRAW);
+                    const a=g.getAttribLocation(program,'p');g.enableVertexAttribArray(a);g.vertexAttribPointer(a,2,g.FLOAT,false,0,0);g.uniform1i(g.getUniformLocation(program,'t'),0);
+                    const tex=g.createTexture();
+                    const capture=new Promise((resolve,reject)=>{spy.onCapture.add(resolve);setTimeout(()=>reject(Error('capture timeout')),12000);});
+                    spy.startCapture(c,0);
+                    g.bindTexture(g.TEXTURE_2D,tex);g.texParameteri(g.TEXTURE_2D,g.TEXTURE_MIN_FILTER,g.NEAREST);g.texParameteri(g.TEXTURE_2D,g.TEXTURE_MAG_FILTER,g.NEAREST);
+                    g.texImage2D(g.TEXTURE_2D,0,g.RGBA,1,1,0,g.RGBA,g.UNSIGNED_BYTE,new Uint8Array([0,255,0,255]));
+                    g.drawArrays(g.TRIANGLES,0,3);
+                    const pixel=new Uint8Array(4);g.readPixels(16,16,1,1,g.RGBA,g.UNSIGNED_BYTE,pixel);
+                    spy.stopCapture();
+                    const frame=await capture;
+                    return {commands:frame.commands.map(x=>x.name),pixel:Array.from(pixel)};
+                  }""")
+                  assert {"bindTexture","texImage2D","drawArrays"}<=set(result["commands"]),result
+                  assert result["pixel"]==[0,255,0,255],result
+              else:
+                  page.add_script_tag(path="fixture.js")
+                  result=page.evaluate("window.runFixture()")
+                  assert result=={"registered":True,"children":["known-sprite"],"frame":[8,0,8,8],"bounds":[30,40,16,16]},result
+              print(json.dumps({"tool":tool,"status":"SYNTHETIC_PASS","observation":result,"browser":b.version,"scope":"public synthetic only","gate_promotions":[]}))
+              b.close()
+          PY
