@@ -1,0 +1,172 @@
+name: Public specialist laboratory
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/public-specialist-lab.yml'
+permissions:
+  contents: read
+concurrency:
+  group: public-specialist-lab
+  cancel-in-progress: true
+jobs:
+  qualify:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        tool: [ortools, z3, rapidocr, spectorjs, pixi-devtools, playwright-trace, chromaprint]
+    env:
+      PIP_NO_CACHE_DIR: "1"
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: "1"
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      TOOL: ${{ matrix.tool }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Synthetic public package tests
+        if: matrix.tool == 'ortools' || matrix.tool == 'z3' || matrix.tool == 'rapidocr'
+        shell: bash
+        run: |
+          set -eu
+          case "$TOOL" in
+            ortools) python -m pip install ortools==9.14.6206 ;;
+            z3) python -m pip install z3-solver==4.15.3.0 ;;
+            rapidocr) python -m pip install rapidocr==3.4.1 onnxruntime==1.22.1 Pillow==11.3.0
+              sudo apt-get update -qq
+              sudo apt-get install -y --no-install-recommends fonts-dejavu-core ;;
+          esac
+          python - <<'PY'
+          import json, os, importlib.metadata as md, hashlib
+          tool=os.environ["TOOL"]
+          if tool=="ortools":
+              from ortools.sat.python import cp_model
+              model=cp_model.CpModel()
+              x=[model.NewIntVar(1,4,f"x{i}") for i in range(4)]
+              model.AddAllDifferent(x)
+              model.Add(x[0]==3); model.Add(x[1]==1); model.Add(x[2]==4)
+              solver=cp_model.CpSolver()
+              solver.parameters.max_time_in_seconds=3
+              solver.parameters.num_search_workers=1
+              assert solver.Solve(model) in (cp_model.OPTIMAL,cp_model.FEASIBLE)
+              result=[solver.Value(i) for i in x]
+              assert result==[3,1,4,2]
+              model.Add(x[3]==4)
+              assert solver.Solve(model)==cp_model.INFEASIBLE
+              evidence={"solution":result,"negative":"INFEASIBLE","version":md.version("ortools")}
+          elif tool=="z3":
+              from z3 import Ints,Solver,Distinct,sat,unsat
+              a,b,c,d=Ints("a b c d")
+              s=Solver(); s.set(timeout=3000)
+              s.add(*[v>=1 for v in (a,b,c,d)],*[v<=4 for v in (a,b,c,d)],Distinct(a,b,c,d),a==3,b==1,c==4)
+              assert s.check()==sat
+              result=[s.model()[v].as_long() for v in (a,b,c,d)]
+              assert result==[3,1,4,2]
+              s.add(d==4); assert s.check()==unsat
+              evidence={"solution":result,"negative":"UNSAT","version":md.version("z3-solver")}
+          else:
+              from PIL import Image,ImageDraw,ImageFont
+              import numpy as np
+              from rapidocr import RapidOCR
+              engine=RapidOCR()
+              font=ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",64)
+              results=[]
+              for expected in ("PLAY 42","NEXT 17"):
+                  im=Image.new("RGB",(480,140),"white")
+                  ImageDraw.Draw(im).text((20,20),expected,font=font,fill="black")
+                  output=engine(np.asarray(im))
+                  texts=list(output.txts or [])
+                  actual="".join(texts).replace(" ","").upper()
+                  assert actual==expected.replace(" ",""),(actual,expected)
+                  results.append({"expected":expected,"actual":actual,"fixture_sha256":hashlib.sha256(im.tobytes()).hexdigest()})
+              blank=engine(np.asarray(Image.new("RGB",(480,140),"white")))
+              assert not blank.txts,repr(blank.txts)
+              evidence={"observations":results,"blank":"no text","version":md.version("rapidocr")}
+          print(json.dumps({"tool":tool,"status":"SYNTHETIC_PASS","evidence":evidence,"scope":"public synthetic only"},sort_keys=True))
+          PY
+      - name: Browser install
+        if: matrix.tool == 'spectorjs' || matrix.tool == 'pixi-devtools' || matrix.tool == 'playwright-trace'
+        run: |
+          python -m pip install playwright==1.55.0
+          python -m playwright install --with-deps chromium
+      - name: Browser package preflight
+        if: matrix.tool == 'spectorjs' || matrix.tool == 'pixi-devtools'
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/public-js"
+          cd "$RUNNER_TEMP/public-js"
+          npm init -y >/dev/null
+          if [ "$TOOL" = spectorjs ]; then
+            npm install --ignore-scripts --no-audit --no-fund spectorjs@0.9.33
+          else
+            npm install --ignore-scripts --no-audit --no-fund @pixi/devtools@2.0.1 pixi.js@8.6.6
+          fi
+          npm ls --depth=0
+          sha256sum package-lock.json
+          python - <<'PY'
+          import os,json
+          from pathlib import Path
+          from playwright.sync_api import sync_playwright
+          tool=os.environ["TOOL"]
+          package="spectorjs" if tool=="spectorjs" else "@pixi/devtools"
+          meta=json.loads((Path("node_modules")/package/"package.json").read_text())
+          assert meta["version"]==("0.9.33" if tool=="spectorjs" else "2.0.1")
+          with sync_playwright() as p:
+              browser=p.chromium.launch(args=["--enable-unsafe-swiftshader"])
+              page=browser.new_page()
+              result=page.evaluate("""() => {const c=document.createElement('canvas');c.width=c.height=8;const g=c.getContext('webgl');if(!g)return null;g.clearColor(0,1,0,1);g.clear(g.COLOR_BUFFER_BIT);const p=new Uint8Array(4);g.readPixels(0,0,1,1,g.RGBA,g.UNSIGNED_BYTE,p);return Array.from(p);}""")
+              assert result==[0,255,0,255],result
+              if tool=="spectorjs":
+                  page.add_script_tag(path="node_modules/spectorjs/dist/spector.bundle.js")
+                  assert page.evaluate("typeof SPECTOR.Spector === 'function'")
+              print(json.dumps({"tool":tool,"status":"PACKAGE_PRESENT_WEBGL_OK","version":meta["version"],"webgl_pixel":result,"browser":browser.version,"limitation":"No capture or scene registration qualification yet."}))
+              browser.close()
+          PY
+      - name: Trace transition
+        if: matrix.tool == 'playwright-trace'
+        run: |
+          python - <<'PY'
+          from playwright.sync_api import sync_playwright
+          from zipfile import ZipFile
+          from pathlib import Path
+          import os,json,hashlib
+          path=Path(os.environ["RUNNER_TEMP"])/"synthetic-trace.zip"
+          with sync_playwright() as p:
+              b=p.chromium.launch(); c=b.new_context()
+              c.tracing.start(screenshots=True,snapshots=True,sources=False)
+              page=c.new_page()
+              page.set_content("""<button onclick="this.textContent='DONE'">PLAY</button>""")
+              page.get_by_role("button",name="PLAY",exact=True).click()
+              assert page.get_by_role("button",name="DONE",exact=True).count()==1
+              c.tracing.stop(path=path); b.close()
+          with ZipFile(path) as z:
+              events=[json.loads(line) for n in z.namelist() if n.endswith(".trace") for line in z.read(n).splitlines()]
+          assert any(e.get("type")=="before" and e.get("method")=="click" for e in events)
+          print(json.dumps({"tool":"playwright-trace","status":"SYNTHETIC_PASS","trace_sha256":hashlib.sha256(path.read_bytes()).hexdigest()}))
+          PY
+      - name: Chromaprint positive and negative controls
+        if: matrix.tool == 'chromaprint'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libchromaprint-tools
+          python - <<'PY'
+          import wave, math, struct, os, json, subprocess, hashlib
+          from pathlib import Path
+          root=Path(os.environ["RUNNER_TEMP"])
+          def audio(name,notes):
+              path=root/name
+              with wave.open(str(path),"wb") as w:
+                  w.setparams((1,2,16000,0,"NONE","not compressed"))
+                  w.writeframes(b"".join(struct.pack("<h",int(9000*math.sin(2*math.pi*notes[(i//4000)%len(notes)]*i/16000))) for i in range(192000)))
+              return path
+          def fp(path):
+              r=json.loads(subprocess.check_output(["fpcalc","-json",str(path)],text=True))
+              assert r["fingerprint"]
+              return hashlib.sha256(r["fingerprint"].encode()).hexdigest()
+          a=audio("a.wav",[220,330,440,523]); b=audio("b.wav",[880,660,311,185,392])
+          fa,fb=fp(a),fp(b); assert fa==fp(a) and fa!=fb
+          print(json.dumps({"tool":"chromaprint","status":"SYNTHETIC_PASS","positive":fa,"negative":fb,"limitation":"not short FX qualification"}))
+          PY
