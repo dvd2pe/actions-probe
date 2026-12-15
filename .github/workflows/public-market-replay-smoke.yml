@@ -1,0 +1,93 @@
+name: Public market replay smoke
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-market-replay-smoke.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-market-replay-smoke
+  cancel-in-progress: false
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Run read-only historical replay and position reconstruction
+        run: |
+          python3 - <<'PY'
+          import json, time, urllib.request, re, statistics
+          from decimal import Decimal as D
+          def get(p):
+              req=urllib.request.Request('https://api.hyperliquid.xyz/info',data=json.dumps(p).encode(),headers={'Content-Type':'application/json'})
+              with urllib.request.urlopen(req,timeout=20) as r:
+                  assert r.status==200
+                  rows=json.load(r)
+              assert isinstance(rows,list)
+              return rows
+          def rounds(rows):
+              active={}; closed=[]; gaps=0; skipped=0
+              for f in sorted({(x['coin'],x['tid'],x['time']):x for x in rows}.values(),key=lambda x:(x['time'],x['tid'])):
+                  c=f['coin']; side=f['side']; p=D(f['startPosition']); q=D(f['sz'])
+                  if c.startswith('@') or '/' in c or f.get('dir','').startswith(('Buy','Sell')) or f.get('feeToken','USDC')!='USDC' or side not in ('A','B') or q<=0:
+                      active.pop(c,None); skipped+=1; continue
+                  n=p+(q if side=='B' else -q); fee=D(f['fee']); pnl=D(f['closedPnl'])
+                  if c in active and active[c][1]!=p:
+                      del active[c]; gaps+=1
+                  if p==0 and n!=0:
+                      active[c]=[f['time'],n,pnl-fee]
+                  elif c in active:
+                      a=active[c]; flip=p*n<0
+                      a[2]+=pnl-(fee*abs(p)/q if flip else fee)
+                      a[1]=n
+                      if n==0 or flip:
+                          closed.append(((f['time']-a[0])/60000,a[2]))
+                          del active[c]
+                          if flip: active[c]=[f['time'],n,-fee*abs(n)/q]
+                  elif p*n<0:
+                      active[c]=[f['time'],n,-fee*abs(n)/q]
+              return closed,gaps,skipped,len(active)
+          def fill(tid,minute,p,q,side,fee,pnl='0'):
+              return dict(coin='BTC',tid=tid,time=minute*60000,startPosition=p,sz=q,side=side,fee=fee,closedPnl=pnl,feeToken='USDC')
+          x,g,s,o=rounds([fill(1,0,'0','2','B','0.2'),fill(2,1,'2','1','A','0.1','1'),fill(3,2,'1','1','A','0.1','2')])
+          assert x==[(2.0,D('2.6'))] and (g,s,o)==(0,0,0)
+          x,g,s,o=rounds([fill(1,0,'0','1','B','0.1'),fill(2,1,'1','2','A','0.2','1'),fill(3,2,'-1','1','B','0.1','1')])
+          assert x==[(1.0,D('0.8')),(1.0,D('0.8'))]
+          x,g,s,o=rounds([fill(1,0,'0','1','B','0.1'),fill(2,1,'2','2','A','0.2','1')])
+          assert not x and g==1
+          print('ROUND_UNIT_PASS 3/3',flush=True)
+          trades=get({'type':'recentTrades','coin':'BTC'})
+          users=list(dict.fromkeys(u for x in trades for u in x.get('users',[]) if isinstance(u,str) and re.fullmatch('0x[0-9a-fA-F]{40}',u)))
+          now=int(time.time()*1000)
+          count=total=short=positive=0
+          for user in users[:5]:
+              rows=get({'type':'userFillsByTime','user':user,'startTime':now-86400000,'endTime':now,'aggregateByTime':False})
+              closed,g,s,o=rounds(rows); nshort=[x for x in closed if 1<=x[0]<=60]
+              count+=len(rows);total+=len(closed);short+=len(nshort);positive+=sum(x[1]>0 for x in nshort)
+              print('ROUND_CONTROL',json.dumps(dict(fills=len(rows),complete=len(closed),short=len(nshort),gaps=g,skipped=s,open=o,possible_truncation=len(rows)>=2000)),flush=True)
+          print('ROUND_SUMMARY',json.dumps(dict(controls=min(len(users),5),fills=count,complete=total,short=short,positive_short=positive)),flush=True)
+          # Fixed, predeclared generic diagnostic: long only, non-overlapping positions,
+          # signal at close, entry next open plus one minute, exit open H minutes later.
+          # 100 units starting equity, 1x, 9 bps fee plus 15 bps assumed friction.
+          # No funding, actual order book, minimum order or FX model: diagnostic only.
+          end=now//60000*60000-1
+          for coin in ('BTC','ETH','SOL'):
+              rows=get({'type':'candleSnapshot','req':{'coin':coin,'interval':'1m','startTime':end+1-4800*60000,'endTime':end}})
+              rows=sorted({int(x['t']):x for x in rows if int(x['T'])<=end}.values(),key=lambda x:int(x['t']))
+              assert len(rows)==4800 and all(int(b['t'])-int(a['t'])==60000 for a,b in zip(rows,rows[1:]))
+              close=[float(x['c']) for x in rows]; op=[float(x['o']) for x in rows]
+              cut=3600
+              for h in (5,15,30,60):
+                  # Final 25% held out chronologically; no tuning.
+                  eq=100.; peak=100.; dd=0.; ret=[]; i=cut
+                  while i+2+h<len(rows):
+                      if close[i]>close[i-5]*1.001:
+                          a=i+2;b=a+h
+                          r=op[b]/op[a]-1-0.0024
+                          ret.append(r);eq*=1+r;peak=max(peak,eq);dd=max(dd,1-eq/peak)
+                          i=b
+                      else:i+=1
+                  print('REPLAY_RESULT',json.dumps(dict(coin=coin,horizon=h,history=len(rows),test_minutes=len(rows)-cut,trades=len(ret),win_rate=round(sum(x>0 for x in ret)/len(ret),4) if ret else None,net_pct=round(eq-100,4),max_realized_dd_pct=round(dd*100,4))),flush=True)
+          assert count>0 and total>0,'No complete public control rounds'
+          PY
