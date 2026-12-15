@@ -1,0 +1,60 @@
+name: Public fixed hypothesis cost stress
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-hypothesis-cost-stress.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-hypothesis-cost-stress
+  cancel-in-progress: false
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Evaluate fixed generic hypotheses without orders
+        run: |
+          python3 - <<'PY'
+          import json, time, urllib.request, statistics
+          now=int(time.time()*1000)//60000*60000-1
+          def candles(c):
+              p=dict(type='candleSnapshot',req=dict(coin=c,interval='1m',startTime=now+1-4800*60000,endTime=now))
+              req=urllib.request.Request('https://api.hyperliquid.xyz/info',data=json.dumps(p).encode(),headers={'Content-Type':'application/json'})
+              with urllib.request.urlopen(req,timeout=20) as r: v=json.load(r)
+              v=sorted({int(x['t']):x for x in v if int(x['T'])<=now}.values(),key=lambda x:int(x['t']))
+              assert len(v)==4800 and all(int(b['t'])-int(a['t'])==60000 for a,b in zip(v,v[1:]))
+              return [float(x['o']) for x in v],[float(x['c']) for x in v]
+          def replay(o,c,start,end,sign,h,threshold):
+              gross=[]; i=start
+              while i+2+h<end:
+                  move=c[i]/c[i-5]-1
+                  if abs(move)>=threshold:
+                      direction=(1 if move>0 else -1)*sign
+                      a=i+2;b=a+h
+                      gross.append(direction*(o[b]/o[a]-1))
+                      i=b
+                  else:i+=1
+              return gross
+          def metrics(rs,cost):
+              eq=peak=100.;dd=0.;wins=0
+              for r in rs:
+                  x=r-cost;eq*=1+x;peak=max(peak,eq);dd=max(dd,1-eq/peak);wins+=x>0
+              return dict(n=len(rs),net=round(eq-100,4),dd=round(dd*100,4),wins=wins)
+          allrows=[]
+          # Fixed parameters, two chronological diagnostic windows, one-minute extra delay.
+          # Reusing some earlier dates means this is exploratory, not fresh out-of-sample certification.
+          for coin in ('BTC','ETH','SOL'):
+              o,c=candles(coin)
+              for family,sign in [('trend',1),('reversion',-1)]:
+                  for h in (5,15,30):
+                      for threshold in (.002,.004):
+                          r1=replay(o,c,2400,3600,sign,h,threshold)
+                          r2=replay(o,c,3600,4800,sign,h,threshold)
+                          row=dict(coin=coin,family=family,hold=h,threshold=threshold,w1=metrics(r1,.0024),w2=metrics(r2,.0024),stress1=metrics(r1,.0039),stress2=metrics(r2,.0039))
+                          allrows.append(row)
+                          print('HYPOTHESIS_RESULT',json.dumps(row),flush=True)
+          p=[x for x in allrows if all(x[k]['net']>0 and x[k]['n']>=10 for k in ('w1','w2','stress1','stress2'))]
+          print('TOURNAMENT_SUMMARY',json.dumps(dict(configurations=len(allrows),both_positive=sum(x['w1']['net']>0 and x['w2']['net']>0 for x in allrows),stress_positive_min10=len(p),best_second=max(allrows,key=lambda x:x['w2']['net']),eligible=p)),flush=True)
+          PY
