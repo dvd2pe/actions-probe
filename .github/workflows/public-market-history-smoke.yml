@@ -1,0 +1,44 @@
+name: Public market history smoke
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-market-history-smoke.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-market-history-smoke
+  cancel-in-progress: false
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Validate historical market candles and public example vault fills
+        run: |
+          python3 - <<'PY'
+          import json, time, urllib.request, statistics
+          from decimal import Decimal
+          def get(payload):
+              t=time.monotonic()
+              req=urllib.request.Request('https://api.hyperliquid.xyz/info',data=json.dumps(payload).encode(),headers={'Content-Type':'application/json'})
+              with urllib.request.urlopen(req,timeout=20) as r:
+                  assert r.status==200
+                  rows=json.load(r)
+              assert isinstance(rows,list)
+              return rows,round((time.monotonic()-t)*1000,2)
+          end=int(time.time()*1000)//60000*60000-1
+          for coin in ('BTC','ETH','SOL'):
+              rows,ms=get({'type':'candleSnapshot','req':{'coin':coin,'interval':'1m','startTime':end+1-1440*60000,'endTime':end}})
+              ts=sorted({int(x['t']) for x in rows if int(x['T'])<=end})
+              assert ts and all(Decimal(x['h'])>=max(Decimal(x['o']),Decimal(x['c']))>=min(Decimal(x['o']),Decimal(x['c']))>=Decimal(x['l']) for x in rows)
+              gaps=sum(max(0,(b-a)//60000-1) for a,b in zip(ts,ts[1:]))
+              print('CANDLE_RESULT',json.dumps({'coin':coin,'closed_unique':len(ts),'expected':1440,'internal_gaps':gaps,'rtt_ms':ms,'start':ts[0],'end':ts[-1]}),flush=True)
+          # Public example vault from the exchange API documentation, not a private research shortlist.
+          rows,ms=get({'type':'userFillsByTime','user':'0xdfc24b077bc1425ad1dea75bcb6f8158e10df303','startTime':end-86400000,'endTime':end,'aggregateByTime':False})
+          required={'coin','px','sz','side','time','startPosition','closedPnl','fee','tid'}
+          assert all(required<=set(x) for x in rows)
+          print('FILL_RESULT',json.dumps({'rows':len(rows),'schema_ok':bool(rows),'page_limit_possible':len(rows)>=2000,'rtt_ms':ms}),flush=True)
+          # Empty fills are not evidence of acquisition success.
+          assert rows,'No fills from public example vault; fill acquisition not demonstrated'
+          PY
