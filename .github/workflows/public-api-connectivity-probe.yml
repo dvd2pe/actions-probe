@@ -1,0 +1,30 @@
+name: Public market API connectivity probe
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/public-api-connectivity-probe.yml'
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check read-only market data endpoint
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, urllib.request, time, statistics
+          elapsed=[]
+          for i in range(3):
+              req=urllib.request.Request("https://api.hyperliquid.xyz/info", data=b'{"type":"allMids"}', headers={"Content-Type":"application/json"})
+              t=time.monotonic()
+              with urllib.request.urlopen(req,timeout=15) as r:
+                  data=json.load(r)
+                  assert isinstance(data,dict) and "BTC" in data and "ETH" in data
+                  elapsed.append(round((time.monotonic()-t)*1000,2))
+                  print("HTTP",r.status,"instruments",len(data),"RTT ms",elapsed[-1])
+          print("Median HTTP RTT ms",statistics.median(elapsed))
+          print("Read-only smoke: PASS; no wallet information, credentials or orders used.")
+          PY
