@@ -1,0 +1,86 @@
+name: Public conditional prediction validation
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-conditional-prediction.yml']
+permissions:
+  contents: read
+concurrency:
+  group: public-conditional-prediction
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate abstention and cost sensitivity with separated time windows
+        run: |
+          python3 - <<'PY'
+          import json, time, urllib.request, statistics, math
+          end=int(time.time()*1000)//900000*900000-1
+          fee=.0024; stress=.0039
+          def data(coin,interval,ms):
+              p=dict(type='candleSnapshot',req=dict(coin=coin,interval=interval,startTime=end+1-4800*ms,endTime=end))
+              req=urllib.request.Request('https://api.hyperliquid.xyz/info',data=json.dumps(p).encode(),headers={'Content-Type':'application/json'})
+              with urllib.request.urlopen(req,timeout=20) as r:v=json.load(r)
+              v=sorted({int(x['t']):x for x in v if int(x['T'])<=end}.values(),key=lambda x:int(x['t']))
+              assert len(v)==4800 and all(int(b['t'])-int(a['t'])==ms for a,b in zip(v,v[1:]))
+              return v
+          def features(v):
+              o=[float(x['o']) for x in v]; c=[float(x['c']) for x in v]
+              vol=[float(x['v']) for x in v]; f={}
+              for i in range(24,len(v)):
+                  r=c[i]/c[i-3]-1
+                  trend=c[i]/c[i-24]-1
+                  activity=vol[i]/max(1e-12,statistics.median(vol[i-24:i]))
+                  f[i]=(r,trend,activity)
+              return o,f
+          def replay(o,f,start,end,h,threshold,activity,family):
+              ret=[]; i=max(start,24); candidates=0
+              while i+2+h<end:
+                  r,t,a=f[i]
+                  if abs(r)>=threshold and a>=activity and (family!='aligned' or r*t>0):
+                      direction=(1 if r>0 else -1)*(-1 if family=='reversal' else 1)
+                      entry=i+2; exit=entry+h
+                      ret.append(direction*(o[exit]/o[entry]-1))
+                      i=exit; candidates+=1
+                  else:i+=1
+              return ret
+          def stats(rs,c):
+              eq=peak=100.;dd=0.;wins=0
+              for x in rs:
+                  z=x-c;eq*=1+z;peak=max(peak,eq);dd=max(dd,1-eq/peak);wins+=z>0
+              return dict(n=len(rs),net=round(eq-100,4),dd=round(dd*100,4),win=round(wins/len(rs),4) if rs else None,mean=round((statistics.mean(rs)-c)*100,5) if rs else None)
+          tested=0; picks=[]; positive=0; total=0
+          for coin in ('BTC','ETH','SOL'):
+              for interval,ms in [('5m',300000),('15m',900000)]:
+                  v=data(coin,interval,ms);o,f=features(v)
+                  # Chronological train 60%, selection 20%, locked diagnostic 20%.
+                  # The last window overlaps previous research; not a new prospective holdout.
+                  eligible=[]
+                  for family in ('trend','reversal','aligned'):
+                      for h in ((1,3,6,12) if interval=='5m' else (1,2,4)):
+                          for threshold in (.003,.005,.008,.012):
+                              for activity in (1.,1.5,2.):
+                                  tested+=1
+                                  rs=replay(o,f,24,2880,h,threshold,activity,family)
+                                  m=stats(rs,stress)
+                                  if m['n']>=30 and m['net']>0 and m['dd']<=10:
+                                      eligible.append((m['mean'],family,h,threshold,activity,m))
+                  shortlist=sorted(eligible,key=lambda x:x[0],reverse=True)[:5]
+                  valid=[]
+                  for _,family,h,t,a,m in shortlist:
+                      vs=stats(replay(o,f,2880,3840,h,t,a,family),stress)
+                      if vs['n']>=10 and vs['net']>0 and vs['dd']<=10:
+                          valid.append((vs['mean'],family,h,t,a,m,vs))
+                  print('SELECTION',json.dumps(dict(coin=coin,interval=interval,train_eligible=len(eligible),validation_eligible=len(valid))),flush=True)
+                  if not valid:continue
+                  _,family,h,t,a,m,vs=max(valid,key=lambda x:x[0])
+                  rs=replay(o,f,3840,4800,h,t,a,family)
+                  result=dict(coin=coin,interval=interval,family=family,hold_minutes=h*ms//60000,threshold=t,activity=a,train=m,validation=vs,test=stats(rs,fee),test_stress=stats(rs,stress))
+                  picks.append(result);total+=len(rs)
+                  positive+=result['test_stress']['net']>0 and len(rs)>=10
+                  print('LOCKED_TEST',json.dumps(result),flush=True)
+                  time.sleep(1)
+          print('PREDICTION_SUMMARY',json.dumps(dict(configurations=tested,selected=len(picks),positive_stress_min10=positive,test_trades=total,results=picks,certified=0)),flush=True)
+          PY
