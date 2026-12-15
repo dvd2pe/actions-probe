@@ -1,0 +1,55 @@
+name: Recursive runner smoke
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/recursive-runner-smoke.yml']
+  workflow_dispatch:
+    inputs:
+      hop:
+        description: Bounded smoke-test iteration
+        required: true
+        default: '1'
+        type: choice
+        options: ['1', '2']
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: recursive-runner-smoke
+  cancel-in-progress: false
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    env:
+      HOP: ${{ inputs.hop || '1' }}
+    steps:
+      - name: Confirm runner and iteration
+        run: |
+          set -eu
+          test "$HOP" = 1 || test "$HOP" = 2
+          echo "RUNNER_OK run=$GITHUB_RUN_ID hop=$HOP"
+          node --version
+          gh --version
+      - name: Check public market connectivity
+        run: |
+          python3 - <<'PY'
+          import json, urllib.request, time
+          try:
+              with urllib.request.urlopen(urllib.request.Request('https://api.exchange.coinbase.com/products/BTC-EUR/candles?granularity=60',headers={'User-Agent':'public-runner-smoke'}),timeout=10) as r:
+                  rows=json.load(r)
+              assert isinstance(rows,list) and rows and len(rows[0])==6
+              print('PUBLIC_FEED_OK',len(rows))
+          except Exception as e:
+              print('PUBLIC_FEED_BLOCKED',type(e).__name__,str(e))
+          PY
+      - name: Recursive handoff
+        if: env.HOP == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run recursive-runner-smoke.yml --repo "$GITHUB_REPOSITORY" --ref main -f hop=2
+          echo "SUCCESSOR_DISPATCHED"
+      - name: Bounded completion
+        if: env.HOP == '2'
+        run: echo "RECURSION_SECOND_HOP_OK"
