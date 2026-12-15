@@ -56,6 +56,62 @@
           "latencyMs": 166
         }
       ]
+    },
+    {
+      "iteration": 2,
+      "run": "49613762409",
+      "parentRun": "49613732765",
+      "observed": 1797358873.4614816,
+      "data": [
+        {
+          "pair": "BTC-EUR",
+          "ok": true,
+          "closedCandle": [
+            1797358800,
+            42309.48,
+            42362.38,
+            42331.9,
+            42316.89,
+            0.21564602
+          ],
+          "ageSeconds": 13.461,
+          "received": 1797358873.460956,
+          "sha256": "637d37baddbef04df7014afc45e75a07497aba949854c166b7b374fa2edd435c",
+          "latencyMs": 78
+        },
+        {
+          "pair": "ETH-EUR",
+          "ok": false,
+          "closedCandle": [
+            1797358680,
+            1306.86,
+            1306.86,
+            1306.86,
+            1306.86,
+            0.05765794
+          ],
+          "ageSeconds": 133.446,
+          "received": 1797358873.446015,
+          "sha256": "54c94742c7e790bd76921c685aed1e4ffc68af98f0b04d405fe708c6377e36b4",
+          "latencyMs": 63
+        },
+        {
+          "pair": "SOL-EUR",
+          "ok": true,
+          "closedCandle": [
+            1797358800,
+            52.06,
+            52.11,
+            52.07,
+            52.09,
+            36.139
+          ],
+          "ageSeconds": 13.45,
+          "received": 1797358873.4502466,
+          "sha256": "e91b82dbf7927fd917fec342c73e801142e61ffdd64afa7585c704a8662826a5",
+          "latencyMs": 67
+        }
+      ]
     }
   ],
   "limit": 3
