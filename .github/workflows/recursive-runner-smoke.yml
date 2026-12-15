@@ -1,7 +1,7 @@
-name: Recursive runner smoke
+name: Recursive public feed ledger smoke
 on:
   push:
-    branches: [main]
+    branches: [public-feed-recursion-test]
     paths: ['.github/workflows/recursive-runner-smoke.yml']
   workflow_dispatch:
     inputs:
@@ -12,44 +12,83 @@ on:
         type: choice
         options: ['1', '2']
 permissions:
-  contents: read
+  contents: write
   actions: write
 concurrency:
-  group: recursive-runner-smoke
+  group: public-feed-recursion-test
   cancel-in-progress: false
 jobs:
-  probe:
+  poll:
+    if: github.ref == 'refs/heads/public-feed-recursion-test'
     runs-on: ubuntu-latest
     timeout-minutes: 2
-    env:
-      HOP: ${{ inputs.hop || '1' }}
     steps:
-      - name: Confirm runner and iteration
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: public-feed-recursion-test
+      - name: Poll persisted ledger and capture public data
         run: |
           set -eu
-          test "$HOP" = 1 || test "$HOP" = 2
-          echo "RUNNER_OK run=$GITHUB_RUN_ID hop=$HOP"
-          node --version
-          gh --version
-      - name: Check public market connectivity
-        run: |
+          git fetch origin public-feed-recursion-test
+          git merge --ff-only origin/public-feed-recursion-test
           python3 - <<'PY'
-          import json, urllib.request, time
-          try:
-              with urllib.request.urlopen(urllib.request.Request('https://api.exchange.coinbase.com/products/BTC-EUR/candles?granularity=60',headers={'User-Agent':'public-runner-smoke'}),timeout=10) as r:
-                  rows=json.load(r)
-              assert isinstance(rows,list) and rows and len(rows[0])==6
-              print('PUBLIC_FEED_OK',len(rows))
-          except Exception as e:
-              print('PUBLIC_FEED_BLOCKED',type(e).__name__,str(e))
+          import json, pathlib, os, urllib.request, time, hashlib, concurrent.futures
+          p=pathlib.Path('public-feed-probe/ledger.json')
+          p.parent.mkdir(exist_ok=True)
+          s=json.loads(p.read_text()) if p.exists() else {'schema':'public-feed-probe-v1','cycles':[],'limit':3}
+          assert s['schema']=='public-feed-probe-v1' and s['limit']==3
+          assert len(s['cycles'])<=3
+          if len(s['cycles'])>=3:
+              print('LIMIT_REACHED'); raise SystemExit(0)
+          rid=os.environ['GITHUB_RUN_ID']
+          assert rid not in [x['run'] for x in s['cycles']]
+          def fetch(pair):
+              t=time.time()
+              try:
+                  url='https://api.exchange.coinbase.com/products/'+pair+'/candles?granularity=60'
+                  with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-data-smoke/1.0','Cache-Control':'no-cache'}),timeout=10) as r:
+                      raw=r.read()
+                  now=time.time(); data=json.loads(raw)
+                  valid=sorted([x for x in data if isinstance(x,list) and len(x)==6 and x[0]+60<=now and x[3]>0 and x[4]>0],reverse=True)
+                  assert valid
+                  age=now-valid[0][0]-60
+                  return {'pair':pair,'ok':0<=age<=120,'closedCandle':valid[0],'ageSeconds':round(age,3),'received':now,'sha256':hashlib.sha256(raw).hexdigest(),'latencyMs':round((now-t)*1000)}
+              except Exception as e:
+                  return {'pair':pair,'ok':False,'error':str(e)}
+          with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+              result=list(pool.map(fetch,['BTC-EUR','ETH-EUR','SOL-EUR']))
+          row={'iteration':len(s['cycles'])+1,'run':rid,'parentRun':s['cycles'][-1]['run'] if s['cycles'] else None,'observed':time.time(),'data':result}
+          s['cycles'].append(row)
+          p.write_text(json.dumps(s,indent=2)+'\n')
+          print('POLL_RECORDED',row['iteration'],rid,'fresh',sum(x['ok'] for x in result))
           PY
-      - name: Recursive handoff
-        if: env.HOP == '1'
+      - name: Persist public-only evidence and re-read remote ledger
+        run: |
+          set -eu
+          git config user.name public-feed-probe
+          git config user.email public-feed-probe@users.noreply.github.com
+          git add public-feed-probe/ledger.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Public feed probe evidence run $GITHUB_RUN_ID"
+            git push origin HEAD:public-feed-recursion-test
+          fi
+          git fetch origin public-feed-recursion-test
+          git merge --ff-only origin/public-feed-recursion-test
+          python3 - <<'PY'
+          import json,os
+          s=json.load(open('public-feed-probe/ledger.json'))
+          print('REMOTE_LEDGER_COUNT',len(s['cycles']))
+          with open(os.environ['GITHUB_ENV'],'a') as f: f.write('POLL_COUNT='+str(len(s['cycles']))+'\n')
+          PY
+      - name: Dispatch successor from persisted state
+        if: env.POLL_COUNT != '3'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh workflow run recursive-runner-smoke.yml --repo "$GITHUB_REPOSITORY" --ref main -f hop=2
-          echo "SUCCESSOR_DISPATCHED"
-      - name: Bounded completion
-        if: env.HOP == '2'
-        run: echo "RECURSION_SECOND_HOP_OK"
+          set -eu
+          test "$POLL_COUNT" -lt 3
+          gh workflow run recursive-runner-smoke.yml --repo "$GITHUB_REPOSITORY" --ref public-feed-recursion-test -f hop=2
+          echo "SUCCESSOR_DISPATCHED_AFTER_PERSISTED_POLL $POLL_COUNT"
+      - name: Stop bounded smoke
+        if: env.POLL_COUNT == '3'
+        run: echo "THREE_PERSISTED_POLLS_COMPLETE"
