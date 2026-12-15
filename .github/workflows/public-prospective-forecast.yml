@@ -1,0 +1,80 @@
+name: Public prospective forecast audit
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-prospective-forecast.yml']
+permissions:
+  contents: read
+concurrency:
+  group: public-prospective-forecast
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Freeze forecasts, then observe outcomes
+        run: |
+          python3 - <<'PY'
+          import json, time, urllib.request, statistics, hashlib, math
+          def get(p):
+              req=urllib.request.Request('https://api.hyperliquid.xyz/info',data=json.dumps(p).encode(),headers={'Content-Type':'application/json'})
+              with urllib.request.urlopen(req,timeout=12) as r:return json.load(r)
+          def book(c):
+              b=get({'type':'l2Book','coin':c}); received=int(time.time()*1000)
+              age=received-int(b['time'])
+              bid=float(b['levels'][0][0]['px']);ask=float(b['levels'][1][0]['px'])
+              assert 0<=age<=3000 and 0<bid<=ask
+              return dict(bid=bid,ask=ask,mid=(bid+ask)/2,received=received,exchange=int(b['time']))
+          def fit(rows,indices,h,condition):
+              c=[float(x['c']) for x in rows];o=[float(x['o']) for x in rows]
+              values=[o[i+1+h]/o[i+1]-1 for i in indices if (c[i]>c[i-5])==condition]
+              if len(values)<30:raise ValueError('insufficient historical conditional observations')
+              return (sum(x>0 for x in values)+1)/(len(values)+2),statistics.mean(values),len(values)
+          def result(p,up):return (p-int(up))**2
+          coins=('BTC','ETH','SOL'); horizon=1
+          end=int(time.time()*1000)//60000*60000-1
+          models={}
+          for coin in coins:
+              v=get(dict(type='candleSnapshot',req=dict(coin=coin,interval='1m',startTime=end+1-4800*60000,endTime=end)))
+              v=sorted({int(x['t']):x for x in v if int(x['T'])<=end}.values(),key=lambda x:int(x['t']))
+              assert len(v)==4800 and all(int(b['t'])-int(a['t'])==60000 for a,b in zip(v,v[1:]))
+              train=range(5,3600-2)
+              fitted={s:fit(v,train,horizon,s) for s in (False,True)}
+              o=[float(x['o']) for x in v];c=[float(x['c']) for x in v]
+              base=(1+sum(o[i+2]>o[i+1] for i in train))/(2+len(train))
+              test=range(3600,len(v)-2)
+              # Non-overlapping one-minute labels, chronological training only.
+              model_b=statistics.mean(result(fitted[c[i]>c[i-5]][0],o[i+2]>o[i+1]) for i in test)
+              base_b=statistics.mean(result(base,o[i+2]>o[i+1]) for i in test)
+              p,mean,n=fitted[c[-1]>c[-6]]
+              models[coin]=(p,mean,n,base,model_b,base_b)
+              print('HISTORICAL_CALIBRATION',json.dumps(dict(coin=coin,test_n=len(test),model_brier=model_b,baseline_brier=base_b,conditional_n=n,probability_up=p,mean_return=mean)),flush=True)
+              time.sleep(.5)
+          forecasts=[]
+          for coin in coins:
+              b=book(coin);p,mean,n,base,mb,bb=models[coin]
+              # A generic research rule; paper-only, no venue write endpoint.
+              # Conservative gate: historical improvement, 55% directional confidence,
+              # conditional mean larger than 24bp modeled round-trip friction.
+              direction=1 if p>=.55 and mean>.0024 and mb<bb else -1 if p<=.45 and mean<-.0024 and mb<bb else 0
+              row=dict(coin=coin,probability_up=p,baseline_up=base,mean_historical_return=mean,conditional_n=n,paper_direction=direction,entry=b,deadline_ms=b['received']+60000)
+              forecasts.append(row)
+              time.sleep(.3)
+          raw=json.dumps(forecasts,sort_keys=True,separators=(',',':'))
+          print('FORECAST_FROZEN',raw,flush=True)
+          print('FORECAST_SHA256',hashlib.sha256(raw.encode()).hexdigest(),flush=True)
+          scores=[]
+          for f in forecasts:
+              time.sleep(max(0,(f['deadline_ms']-int(time.time()*1000))/1000))
+              b=book(f['coin'])
+              if b['received']<f['deadline_ms'] or b['received']-f['deadline_ms']>4000:
+                  print('OUTCOME_INVALID',f['coin'],flush=True);continue
+              e=f['entry'];up=b['mid']>e['mid'];d=f['paper_direction']
+              gross=(b['bid']/e['ask']-1) if d==1 else (1-b['ask']/e['bid']) if d==-1 else 0
+              net=gross-.0024 if d else 0
+              row=dict(coin=f['coin'],up=up,mid_return=b['mid']/e['mid']-1,brier=result(f['probability_up'],up),baseline_brier=result(f['baseline_up'],up),paper_direction=d,net_pct=net*100,outcome=b,deadline_lag_ms=b['received']-f['deadline_ms'])
+              scores.append(row);print('PROSPECTIVE_OUTCOME',json.dumps(row),flush=True)
+          print('PROSPECTIVE_SUMMARY',json.dumps(dict(n=len(scores),paper_trades=sum(x['paper_direction']!=0 for x in scores),positive_paper_trades=sum(x['net_pct']>0 for x in scores),mean_brier=statistics.mean(x['brier'] for x in scores) if scores else None,baseline_brier=statistics.mean(x['baseline_brier'] for x in scores) if scores else None,certified=0)),flush=True)
+          assert len(scores)==3
+          PY
