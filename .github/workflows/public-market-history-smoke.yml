@@ -34,11 +34,18 @@ jobs:
               assert ts and all(Decimal(x['h'])>=max(Decimal(x['o']),Decimal(x['c']))>=min(Decimal(x['o']),Decimal(x['c']))>=Decimal(x['l']) for x in rows)
               gaps=sum(max(0,(b-a)//60000-1) for a,b in zip(ts,ts[1:]))
               print('CANDLE_RESULT',json.dumps({'coin':coin,'closed_unique':len(ts),'expected':1440,'internal_gaps':gaps,'rtt_ms':ms,'start':ts[0],'end':ts[-1]}),flush=True)
-          # Public example vault from the exchange API documentation, not a private research shortlist.
-          rows,ms=get({'type':'userFillsByTime','user':'0xdfc24b077bc1425ad1dea75bcb6f8158e10df303','startTime':end-86400000,'endTime':end,'aggregateByTime':False})
+          # Select a currently active public market participant dynamically; no private shortlist.
+          import re
+          trades,_=get({'type':'recentTrades','coin':'BTC'})
+          users=list(dict.fromkeys(u for x in trades for u in x.get('users',[]) if isinstance(u,str) and re.fullmatch('0x[0-9a-fA-F]{40}',u)))
+          rows=[]; ms=0
+          for user in users[:8]:
+              rows,ms=get({'type':'userFillsByTime','user':user,'startTime':end-86400000,'endTime':int(time.time()*1000),'aggregateByTime':False})
+              if rows: break
+          print('PUBLIC_CONTROL_CANDIDATES',len(users),flush=True)
           required={'coin','px','sz','side','time','startPosition','closedPnl','fee','tid'}
           assert all(required<=set(x) for x in rows)
           print('FILL_RESULT',json.dumps({'rows':len(rows),'schema_ok':bool(rows),'page_limit_possible':len(rows)>=2000,'rtt_ms':ms}),flush=True)
           # Empty fills are not evidence of acquisition success.
-          assert rows,'No fills from public example vault; fill acquisition not demonstrated'
+          assert rows,'No fills from public market participants; fill acquisition not demonstrated'
           PY
