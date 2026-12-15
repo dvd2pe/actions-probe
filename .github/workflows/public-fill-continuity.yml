@@ -1,0 +1,112 @@
+name: Public fill continuity and quote latency
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-fill-continuity.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-fill-continuity
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Audit pagination and causal position sequencing
+        run: |
+          python3 - <<'PY'
+          import json,time,urllib.request,re,collections,statistics,math
+          from decimal import Decimal as D
+          def get(p):
+              req=urllib.request.Request('https://api.hyperliquid.xyz/info',data=json.dumps(p).encode(),headers={'Content-Type':'application/json'})
+              t=time.monotonic()
+              with urllib.request.urlopen(req,timeout=15) as r: v=json.load(r)
+              return v,round((time.monotonic()-t)*1000,2)
+          def clean(rows):
+              return [f for f in {(x['coin'],x['tid'],x['time']):x for x in rows}.values() if not f['coin'].startswith('@') and '/' not in f['coin'] and not f.get('dir','').startswith(('Buy','Sell')) and f.get('feeToken','USDC')=='USDC' and f['side'] in ('A','B') and D(f['sz'])>0]
+          def pos(f):
+              p=D(f['startPosition']);return p,p+D(f['sz'])*(1 if f['side']=='B' else -1)
+          def audit(rows,repair):
+              groups=collections.defaultdict(list)
+              for f in clean(rows):groups[(f['coin'],f['time'])].append(f)
+              prev={};active={};gaps=amb=complete=short=positive=0
+              for (c,t),group in sorted(groups.items(),key=lambda x:x[0]):
+                  g=sorted(group,key=lambda f:f['tid'])
+                  if repair and len(g)>1:
+                      # Accept only uniquely linked sequences, anchored to the previous position where available.
+                      chain=[];p=prev.get(c)
+                      if p is None:
+                          starts=[pos(f)[0] for f in g];ends=[pos(f)[1] for f in g]
+                          candidates=[f for f in g if pos(f)[0] not in ends]
+                          if len(candidates)==1:p=pos(candidates[0])[0]
+                      while g and p is not None:
+                          cand=[f for f in g if pos(f)[0]==p]
+                          if len(cand)!=1:break
+                          f=cand[0];g.remove(f);chain.append(f);p=pos(f)[1]
+                      if g:
+                          amb+=1;prev.pop(c,None);active.pop(c,None);continue
+                      g=chain
+                  for f in g:
+                      p,n=pos(f);q=D(f['sz']);fee=D(f['fee']);pnl=D(f['closedPnl'])
+                      if c in prev and prev[c]!=p:gaps+=1;active.pop(c,None)
+                      prev[c]=n
+                      if p==0 and n!=0:active[c]=[t,pnl-fee]
+                      elif c in active:
+                          a=active[c];flip=p*n<0
+                          a[1]+=pnl-(fee*abs(p)/q if flip else fee)
+                          if n==0 or flip:
+                              complete+=1
+                              if 60000<=t-a[0]<=3600000:short+=1;positive+=a[1]>0
+                              active.pop(c,None)
+                              if flip:active[c]=[t,-fee*abs(n)/q]
+                      elif p*n<0:active[c]=[t,-fee*abs(n)/q]
+              return dict(gaps=gaps,ambiguous_groups=amb,complete=complete,short=short,positive_short=positive)
+          def f(tid,p,q,side):
+              return dict(coin='BTC',time=1000,tid=tid,startPosition=p,sz=q,side=side,fee='0',closedPnl='0')
+          x=[f(2,'0','1','B'),f(1,'1','1','B')]
+          assert audit(x,False)['gaps']==1 and audit(x,True)['gaps']==0
+          y=[f(1,'0','1','B'),f(2,'0','2','B')]
+          assert audit(y,True)['ambiguous_groups']==1
+          print('UNIT_PASS 2/2',flush=True)
+          trades,_=get({'type':'recentTrades','coin':'BTC'})
+          users=list(dict.fromkeys(u for x in trades for u in x.get('users',[]) if isinstance(u,str) and re.fullmatch('0x[0-9a-fA-F]{40}',u)))
+          now=int(time.time()*1000);begin=now-86400000
+          assert len(users)>=3
+          for i,u in enumerate(users[:3]):
+              def page(a,b):
+                  return get(dict(type='userFillsByTime',user=u,startTime=a,endTime=b,aggregateByTime=False))[0]
+              first=page(begin,now);todo=[(begin,now,first)];rows=[];calls=1;unresolved=0
+              while todo:
+                  a,b,p=todo.pop()
+                  if len(p)<2000:rows.extend(p);continue
+                  if a>=b or calls+2>13:
+                      unresolved+=1;rows.extend(p);continue
+                  m=(a+b)//2
+                  time.sleep(.4);left=page(a,m);time.sleep(.4);right=page(m+1,b);calls+=2
+                  todo.extend([(a,m,left),(m+1,b,right)])
+              unique=list({(x['coin'],x['tid'],x['time']):x for x in rows}.values())
+              base=audit(unique,False);repair=audit(unique,True)
+              print('CONTINUITY_RESULT',json.dumps(dict(control=i+1,first=len(first),unique=len(unique),requests=calls,unresolved_pages=unresolved,retention_limit_possible=len(unique)>=10000,baseline=base,repair=repair)),flush=True)
+              time.sleep(.5)
+          PY
+      - name: Measure live public order book receipt and spread
+        run: |
+          python3 - <<'PY'
+          import json,time,urllib.request,statistics,math
+          def pct(a,p):return sorted(a)[max(0,math.ceil(p*len(a))-1)]
+          for coin in ('BTC','ETH','SOL'):
+              lag=[];rtt=[];spread=[];neg=0
+              for i in range(5):
+                  req=urllib.request.Request('https://api.hyperliquid.xyz/info',data=json.dumps({'type':'l2Book','coin':coin}).encode(),headers={'Content-Type':'application/json'})
+                  t=time.monotonic()
+                  with urllib.request.urlopen(req,timeout=10) as r:b=json.load(r)
+                  end=time.time_ns()/1e6;rtt.append((time.monotonic()-t)*1000)
+                  age=end-int(b['time']);lag.append(age);neg+=age<0
+                  bid=float(b['levels'][0][0]['px']);ask=float(b['levels'][1][0]['px'])
+                  assert ask>=bid>0
+                  spread.append(10000*(ask-bid)/((ask+bid)/2))
+                  time.sleep(.25)
+              print('QUOTE_RESULT',json.dumps(dict(coin=coin,n=len(lag),rtt_median_ms=round(statistics.median(rtt),2),snapshot_age_p95_ms=round(pct(lag,.95),2),negative_ages=neg,spread_median_bps=round(statistics.median(spread),4))),flush=True)
+          PY
