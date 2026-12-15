@@ -1,0 +1,78 @@
+name: Public cross-market forecast diagnostics
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-cross-market-forecast.yml']
+permissions:
+  contents: read
+concurrency:
+  group: public-cross-market-forecast
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate cross-market predictors using purged chronological windows
+        run: |
+          python3 - <<'PY'
+          import json, time, urllib.request, statistics, math, collections
+          end=int(time.time()*1000)//60000*60000-1
+          coins=('BTC','ETH','SOL')
+          def get(c):
+              p=dict(type='candleSnapshot',req=dict(coin=c,interval='1m',startTime=end+1-4800*60000,endTime=end))
+              req=urllib.request.Request('https://api.hyperliquid.xyz/info',data=json.dumps(p).encode(),headers={'Content-Type':'application/json'})
+              with urllib.request.urlopen(req,timeout=20) as r:v=json.load(r)
+              v=sorted({int(x['t']):x for x in v if int(x['T'])<=end}.values(),key=lambda x:int(x['t']))
+              assert len(v)==4800 and all(int(b['t'])-int(a['t'])==60000 for a,b in zip(v,v[1:]))
+              return v
+          data={c:get(c) for c in coins}
+          assert all([x['t'] for x in data[c]]==[x['t'] for x in data['BTC']] for c in coins)
+          close={c:[float(x['c']) for x in data[c]] for c in coins}
+          op={c:[float(x['o']) for x in data[c]] for c in coins}
+          def state(c,i,look,kind):
+              s=lambda a: int(close[a][i]>close[a][i-look])
+              others=tuple(s(a) for a in coins if a!=c)
+              return (s(c),) if kind=='own' else others if kind=='cross' else (s(c),)+others
+          def metrics(rows):
+              if not rows:return None
+              return dict(n=len(rows),accuracy=sum((p>=.5)==y for p,y,_ in rows)/len(rows),brier=statistics.mean((p-y)**2 for p,y,_ in rows))
+          configs=0;selected=[]
+          for c in coins:
+              for h in (1,5,15,30,60):
+                  # One-minute extra entry delay and non-overlapping labels.
+                  train=range(30,2880-h-2,h)
+                  val=range(2880,3840-h-2,h)
+                  test=range(3840,4800-h-2,h)
+                  def label(i):return op[c][i+2+h]/op[c][i+2]-1
+                  base=(1+sum(label(i)>0 for i in train))/(2+len(train))
+                  vb=metrics([(base,int(label(i)>0),label(i)) for i in val])
+                  tb=metrics([(base,int(label(i)>0),label(i)) for i in test])
+                  opts=[]
+                  for look in (1,3,5,15,30):
+                      for kind in ('own','cross','combined'):
+                          configs+=1
+                          bins=collections.defaultdict(list)
+                          for i in train:bins[state(c,i,look,kind)].append(label(i))
+                          def forecast(i):
+                              v=bins.get(state(c,i,look,kind),[])
+                              return ((sum(x>0 for x in v)+1)/(len(v)+2),statistics.mean(v)) if len(v)>=20 else (base,0.)
+                          m=metrics([(forecast(i)[0],int(label(i)>0),label(i)) for i in val])
+                          opts.append((m['brier'],look,kind,bins))
+                  vbrier,look,kind,bins=min(opts,key=lambda x:x[0])
+                  # A model is frozen by validation only; test used for evaluation, not re-selection.
+                  if vbrier>=vb['brier']:
+                      print('CROSS_REJECT',json.dumps(dict(coin=c,horizon=h,validation_n=vb['n'],best_brier=vbrier,baseline=vb['brier'])),flush=True);continue
+                  rows=[]; trades=[]
+                  for i in test:
+                      v=bins.get(state(c,i,look,kind),[])
+                      p=(sum(x>0 for x in v)+1)/(len(v)+2) if len(v)>=20 else base
+                      mean=statistics.mean(v) if len(v)>=20 else 0
+                      r=label(i);rows.append((p,int(r>0),r))
+                      direction=1 if p>=.55 and mean>.0024 else -1 if p<=.45 and mean<-.0024 else 0
+                      if direction:trades.append(direction*r-.0024)
+                  m=metrics(rows); net=(math.prod(1+x for x in trades)-1)*100
+                  row=dict(coin=c,horizon=h,look=look,kind=kind,validation_brier=vbrier,validation_baseline=vb['brier'],test=m,test_baseline=tb,diagnostic_trades=len(trades),net_pct=net)
+                  selected.append(row);print('CROSS_TEST',json.dumps(row),flush=True)
+          print('CROSS_SUMMARY',json.dumps(dict(configurations=configs,selected=len(selected),better_test_brier=sum(x['test']['brier']<x['test_baseline']['brier'] for x in selected),positive_with_trades=sum(x['diagnostic_trades']>0 and x['net_pct']>0 for x in selected),certified=0)),flush=True)
+          PY
