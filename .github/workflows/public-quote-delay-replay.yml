@@ -1,0 +1,115 @@
+name: Public quote delay replay
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-quote-delay-replay.yml']
+  workflow_dispatch:
+    inputs:
+      hop:
+        description: Bounded smoke continuation (1 or 2)
+        default: '1'
+        type: string
+      previous:
+        description: Previous successful run
+        default: ''
+        type: string
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: public-quote-delay-replay
+  cancel-in-progress: false
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      HOP: ${{ inputs.hop || '1' }}
+      PREVIOUS: ${{ inputs.previous || '' }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify bounded chain and previous result
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$HOP" =~ ^[12]$ ]]
+          if [[ "$HOP" == 2 ]]; then
+            [[ "$PREVIOUS" =~ ^[0-9]+$ ]]
+            for i in {1..10}; do
+              state=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PREVIOUS" --jq '.status + ":" + (.conclusion // "")')
+              if [[ "$state" == completed:success ]]; then break; fi
+              if [[ "$state" == completed:* ]]; then exit 1; fi
+              sleep 3
+            done
+            [[ "$state" == completed:success ]]
+          fi
+      - name: Capture actual BTC book and replay fixed diagnostic delays
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, time, urllib.request, urllib.error, statistics, math
+          from decimal import Decimal as D
+          delays=(1,5,15,30,60)
+          fee=D('0.00045'); budget=D('100')
+          # Fixed long plumbing control, not a trading signal or strategy.
+          def get():
+              req=urllib.request.Request('https://api.hyperliquid.xyz/info',data=b'{"type":"l2Book","coin":"BTC"}',headers={'Content-Type':'application/json'})
+              start=time.monotonic()
+              with urllib.request.urlopen(req,timeout=5) as r:
+                  b=json.load(r)
+              t=time.monotonic(); age=time.time_ns()/1e6-int(b['time'])
+              bid,ask=b['levels']
+              if not bid or not ask or D(ask[0]['px'])<D(bid[0]['px']):raise ValueError('invalid book')
+              return t,bid,ask,age,(t-start)*1000
+          def buy(asks,cash):
+              left=cash;qty=D(0)
+              for x in asks:
+                  p=D(x['px']);n=min(D(x['sz']),left/p)
+                  qty+=n;left-=n*p
+                  if left<D('0.00000001'):return qty
+              raise ValueError('insufficient displayed ask liquidity')
+          def sell(bids,qty):
+              left=qty;cash=D(0)
+              for x in bids:
+                  n=min(left,D(x['sz']));cash+=n*D(x['px']);left-=n
+                  if left<D('0.000000000001'):return cash
+              raise ValueError('insufficient displayed bid liquidity')
+          assert buy([{'px':'2','sz':'100'}],D(100))==50
+          assert sell([{'px':'2','sz':'100'}],D(50))==100
+          print('REPLAY_UNIT_PASS 2/2',flush=True)
+          signal=time.monotonic(); samples=[];errors=0
+          # Each delay enters on the first received book at/after its target.
+          # Hold exactly 60 seconds or longer if next sample is late.
+          while time.monotonic()-signal<128:
+              tick=time.monotonic()
+              try:
+                  t,bid,ask,age,rtt=get()
+                  if 0<=age<=2500:samples.append((t-signal,bid,ask,age,rtt))
+                  else:errors+=1
+              except urllib.error.HTTPError as e:
+                  if e.code==429:raise SystemExit('RATE_LIMIT_STOP 429')
+                  errors+=1
+              except (OSError,ValueError,KeyError,TypeError):errors+=1
+              time.sleep(max(0,1.0-(time.monotonic()-tick)))
+          print('BOOK_SUMMARY',json.dumps({'samples':len(samples),'excluded':errors,'median_rtt_ms':round(statistics.median(x[4] for x in samples),2) if samples else None,'max_gap_s':round(max((b[0]-a[0] for a,b in zip(samples,samples[1:])),default=0),3)}),flush=True)
+          completed=0
+          for delay in delays:
+              a=next((x for x in samples if x[0]>=delay),None)
+              b=next((x for x in samples if a and x[0]>=a[0]+60),None)
+              if not a or not b or a[0]-delay>2.5 or b[0]-a[0]-60>2.5:
+                  print('DELAY_RESULT',json.dumps(dict(delay=delay,status='NO_FILL_STALE')),flush=True);continue
+              qty=buy(a[2],budget/(1+fee));gross=sell(b[1],qty);net=gross*(1-fee)-budget
+              print('DELAY_RESULT',json.dumps(dict(delay=delay,status='PAPER_DIAGNOSTIC',actual_entry_s=round(a[0],3),actual_hold_s=round(b[0]-a[0],3),net_usdc=round(float(net),6),net_pct=round(float(net/budget*100),6))),flush=True)
+              completed+=1
+          print('DELAY_COVERAGE',completed,'/5',flush=True)
+          assert completed==5,'incomplete delay coverage'
+          PY
+      - name: Dispatch one successor after successful replay
+        if: env.HOP == '1'
+        shell: bash
+        run: |
+          gh workflow run public-quote-delay-replay.yml --repo "$GITHUB_REPOSITORY" --ref main -f hop=2 -f previous="$GITHUB_RUN_ID"
+          echo REPLAY_SUCCESSOR_ACCEPTED
+      - name: Close bounded replay chain
+        if: env.HOP == '2'
+        run: echo REPLAY_TWO_HOPS_OK
