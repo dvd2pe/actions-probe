@@ -1,0 +1,91 @@
+name: Public prospective order flow diagnostic
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-order-flow-forecast.yml']
+permissions:
+  contents: read
+concurrency:
+  group: public-order-flow-forecast
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Record prospective order-book and trade-flow predictions
+        run: |
+          python3 - <<'PY'
+          import json,time,urllib.request,urllib.error,math,statistics,hashlib
+          COIN='ETH'; H=(5,15,30); PERIOD=3; FEE=.00045; WINDOW=75
+          def get(p):
+              req=urllib.request.Request('https://api.hyperliquid.xyz/info',data=json.dumps(p).encode(),headers={'Content-Type':'application/json'})
+              with urllib.request.urlopen(req,timeout=8) as r:return json.load(r)
+          def imbalance(b,a):
+              x=sum(float(v['px'])*float(v['sz']) for v in b[:5])
+              y=sum(float(v['px'])*float(v['sz']) for v in a[:5])
+              if x+y<=0:raise ValueError('empty depth')
+              return (x-y)/(x+y)
+          assert imbalance([{'px':'1','sz':'2'}],[{'px':'1','sz':'1'}])==1/3
+          assert imbalance([{'px':'1','sz':'1'}],[{'px':'1','sz':'1'}])==0
+          def snap():
+              trades=get({'type':'recentTrades','coin':COIN})
+              book=get({'type':'l2Book','coin':COIN})
+              now=int(time.time()*1000); stamp=int(book['time']); age=now-stamp
+              bid,ask=book['levels']; bp=float(bid[0]['px']);ap=float(ask[0]['px'])
+              if not (0<=age<=3000 and 0<bp<=ap):raise ValueError('stale or invalid book')
+              seen={}
+              for x in trades:
+                  t=int(x['time'])
+                  if now-15000<=t<=stamp and x['side'] in ('A','B'):
+                      seen[x['tid']]=x
+              flow=[(1 if x['side']=='B' else -1)*float(x['px'])*float(x['sz']) for x in seen.values()]
+              den=sum(abs(x) for x in flow)
+              return dict(t=now,exchange=stamp,bid=bp,ask=ap,mid=(bp+ap)/2,depth=imbalance(bid,ask),flow=sum(flow)/den if den else None,n=len(flow))
+          pending=[]; resolved=[]; allsamples=[]; invalid=0; serial=0
+          start=time.monotonic()
+          while time.monotonic()-start<WINDOW:
+              tick=time.monotonic()
+              try:b=snap()
+              except urllib.error.HTTPError as e:
+                  if e.code==429:raise SystemExit('RATE_LIMIT_STOP 429')
+                  invalid+=1;time.sleep(PERIOD);continue
+              except (OSError,ValueError,KeyError,TypeError):
+                  invalid+=1;time.sleep(PERIOD);continue
+              allsamples.append(b)
+              remaining=[]
+              for f in pending:
+                  if b['t']<f['due']:remaining.append(f);continue
+                  lag=b['t']-f['due']
+                  if lag>5000 or b['exchange']<f['due']:
+                      print('FLOW_INVALID',json.dumps(dict(id=f['id'],lag_ms=lag)),flush=True);continue
+                  r=b['mid']/f['mid']-1
+                  # Directional abstention; no real orders. Only displayed best quotes,
+                  # conservative extra 15bp friction and taker fees, not guaranteed fills.
+                  d=f['direction']
+                  gross=b['bid']/f['ask']-1 if d==1 else 1-b['ask']/f['bid'] if d==-1 else 0
+                  net=gross-2*FEE-.0015 if d else 0
+                  out=dict(id=f['id'],family=f['family'],h=f['h'],direction=d,actual=1 if r>0 else -1 if r<0 else 0,move_pct=r*100,net_pct=net*100,lag_ms=lag)
+                  resolved.append(out);print('FLOW_OUTCOME',json.dumps(out),flush=True)
+              pending=remaining
+              # Fixed non-overlapping forecast blocks for each horizon per family.
+              if time.monotonic()-start<=WINDOW-max(H)-5 and b['flow'] is not None:
+                  for h in H:
+                      for family,score in [('depth',b['depth']),('flow',b['flow']),('aligned',(b['depth']+b['flow'])/2 if b['depth']*b['flow']>0 else 0)]:
+                          if any(f['h']==h and f['family']==family for f in pending):continue
+                          d=1 if score>=.35 else -1 if score<=-.35 else 0
+                          serial+=1
+                          f=dict(id=serial,family=family,h=h,direction=d,score=score,mid=b['mid'],bid=b['bid'],ask=b['ask'],issued=b['t'],due=b['t']+h*1000)
+                          raw=json.dumps(f,sort_keys=True,separators=(',',':'))
+                          print('FLOW_FROZEN',raw,hashlib.sha256(raw.encode()).hexdigest(),flush=True)
+                          pending.append(f)
+              time.sleep(max(0,PERIOD-(time.monotonic()-tick)))
+          summary=[]
+          for family in ('depth','flow','aligned'):
+              for h in H:
+                  r=[x for x in resolved if x['family']==family and x['h']==h]
+                  active=[x for x in r if x['direction']]
+                  summary.append(dict(family=family,h=h,resolved=len(r),active=len(active),correct=sum(x['direction']==x['actual'] for x in active),positive=sum(x['net_pct']>0 for x in active),mean_net_pct=statistics.mean(x['net_pct'] for x in active) if active else None))
+          print('FLOW_SUMMARY',json.dumps(dict(samples=len(allsamples),invalid_snapshots=invalid,issued=serial,resolved=len(resolved),unresolved=len(pending),groups=summary,certified=0)),flush=True)
+          assert len(allsamples)>=8 and resolved,'insufficient actual observations'
+          PY
