@@ -35,10 +35,13 @@ jobs:
           import os, sys, json, re, urllib.request, urllib.error, urllib.parse, base64, hashlib, datetime
           def fail(code):
               print(code); sys.exit(1)
-          token=os.environ.get('BRIDGE_TOKEN','')
-          cfg=os.environ.get('BRIDGE_CONFIG','')
+          token=os.environ.get('BRIDGE_TOKEN','').strip()
+          cfg=os.environ.get('BRIDGE_CONFIG','').strip()
           if not token: fail('BRIDGE_TOKEN_MISSING')
           print('BRIDGE_TOKEN_PRESENT')
+          if token.startswith('Bearer '): token=token[7:].strip()
+          if not re.fullmatch(r'(github_pat_[A-Za-z0-9_]+|ghp_[A-Za-z0-9]+)',token): fail('BRIDGE_TOKEN_FORMAT_INVALID')
+          print('BRIDGE_TOKEN_FORMAT_OK')
           if not cfg: fail('BRIDGE_CONFIG_MISSING')
           print('BRIDGE_CONFIG_PRESENT')
           try:
