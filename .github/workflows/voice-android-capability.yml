@@ -1,0 +1,34 @@
+name: Android public runtime capability QA
+on:
+  push:
+    branches: ['qa/italian-audio-cvp']
+    paths: ['.github/workflows/voice-android-capability.yml']
+permissions:
+  contents: read
+jobs:
+  emulator:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Check hardware acceleration before installing
+        run: |
+          set -euo pipefail
+          uname -m
+          test -c /dev/kvm || { echo KVM_ABSENT; exit 69; }
+          sudo chmod a+rw /dev/kvm
+          echo KVM_PRESENT
+      - name: Install public Android SDK and boot disposable emulator
+        run: |
+          set -euo pipefail
+          sdkmanager --install 'platform-tools' 'emulator' 'system-images;android-35;google_apis;x86_64'
+          echo no | avdmanager create avd --force --name voice-qa --package 'system-images;android-35;google_apis;x86_64'
+          "$ANDROID_HOME/emulator/emulator" -avd voice-qa -no-window -no-snapshot -no-boot-anim -gpu swiftshader_indirect > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          trap 'adb emu kill || true; tail -30 "$RUNNER_TEMP/emulator.log"' EXIT
+          timeout 240 adb wait-for-device
+          timeout 240 bash -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 2; done'
+          adb shell input keyevent 224
+          adb shell input keyevent 223
+          timeout 30 bash -c 'until adb shell dumpsys power | grep -q "mWakefulness=Asleep"; do sleep 1; done'
+          adb shell getprop ro.product.cpu.abi
+          adb shell dumpsys power | grep -E 'mWakefulness=|Display Power: state='
+          echo ANDROID_EMULATOR_SCREEN_OFF_CAPABILITY_PASS_NOT_PRODUCT_QA
