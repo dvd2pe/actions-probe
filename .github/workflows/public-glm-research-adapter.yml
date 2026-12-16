@@ -1,0 +1,80 @@
+name: CVP public GLM research adapter qualification
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-glm-research-adapter.yml']
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Qualify bounded proposal and evidence handoff on CPU
+        run: |
+          python3 - <<'PY'
+          import json,math,hashlib,unittest
+          # Synthetic fixtures only. No model calls, credentials, orders or generated code execution.
+          VERSION='GLM_FINANCE_PROPOSAL_V1'
+          ARMS=('historical','recent','hybrid')
+          FAMILIES=('logistic','tree','mlp','crossmarket','tcn','lstm','transformer','quantum_kernel')
+          MARKETS=('BTCUSDT','ETHUSDT','SOLUSDT')
+          HORIZONS=(5,15,30,60,180,300,900,1800,3600,7200,14400)
+          FEATURES=('market','crossmarket','attention_lagged')
+          def canonical(x):return json.dumps(x,sort_keys=True,separators=(',',':'),allow_nan=False)
+          def digest(x):return hashlib.sha256(canonical(x).encode()).hexdigest()
+          def accept(raw,seen):
+              if not isinstance(raw,str) or len(raw)>4096:raise ValueError('LIMIT')
+              p=json.loads(raw)
+              if not isinstance(p,dict) or set(p)!=set(('version','market','horizon_seconds','family','arm','features','reason')):raise ValueError('SCHEMA')
+              if p['version']!=VERSION or p['market'] not in MARKETS or type(p['horizon_seconds']) is not int or p['horizon_seconds'] not in HORIZONS:raise ValueError('IDENTITY')
+              if p['family'] not in FAMILIES or p['arm'] not in ARMS or p['features'] not in FEATURES:raise ValueError('ENUM')
+              if not isinstance(p['reason'],str) or not 1<=len(p['reason'])<=280:raise ValueError('REASON')
+              # No text/code execution: reason is discarded from runnable identity.
+              spec={k:v for k,v in p.items() if k!='reason'}
+              key=digest(spec)
+              if key in seen:raise ValueError('DUPLICATE')
+              # New model families require their own CPU qualification before dispatch.
+              executable=p['family'] in ('logistic','tree','mlp','crossmarket')
+              return {'spec':spec,'key':key,'status':'RESEARCH_ONLY' if executable else 'QUALIFICATION_REQUIRED','paperOnly':True,'realEUR':0,'mayPromote':False}
+          def rank(tasks):
+              # Worst-first, prioritize short horizons and under-tested families.
+              return sorted(tasks,key=lambda x:(x['attempts'],x['horizon_seconds']>900,x['horizon_seconds'],x['key']))
+          def checkpoint(prev,new):
+              if prev['protocol']!=new['protocol'] or prev['sample']!=new['sample']:raise ValueError('INCOMPARABLE')
+              a,b=prev['mask'],new['mask']
+              if len(a)!=len(b) or any(type(x) is not bool for x in a+b):raise ValueError('MASK')
+              if all(not x or y for x,y in zip(a,b)) and sum(b)>sum(a):return new
+              return prev
+          class Test(unittest.TestCase):
+              def setUp(self):
+                  self.p={'version':VERSION,'market':'BTCUSDT','horizon_seconds':15,'family':'tree','arm':'hybrid','features':'crossmarket','reason':'test lead-lag'}
+              def test_accept(self):
+                  x=accept(canonical(self.p),set())
+                  self.assertEqual(x['status'],'RESEARCH_ONLY');self.assertFalse(x['mayPromote']);self.assertEqual(x['realEUR'],0)
+              def test_duplicate(self):
+                  a=accept(canonical(self.p),set())
+                  with self.assertRaisesRegex(ValueError,'DUPLICATE'):accept(canonical(dict(self.p,reason='different wording')),{a['key']})
+              def test_no_extra_keys(self):
+                  with self.assertRaisesRegex(ValueError,'SCHEMA'):accept(canonical(dict(self.p,code='exec something')),set())
+              def test_no_live_orders(self):
+                  with self.assertRaisesRegex(ValueError,'SCHEMA'):accept(canonical(dict(self.p,realEUR=100)),set())
+              def test_new_family_not_executable(self):
+                  self.assertEqual(accept(canonical(dict(self.p,family='quantum_kernel')),set())['status'],'QUALIFICATION_REQUIRED')
+              def test_intraday_only(self):
+                  with self.assertRaisesRegex(ValueError,'IDENTITY'):accept(canonical(dict(self.p,horizon_seconds=86400)),set())
+              def test_nonregression(self):
+                  a={'protocol':VERSION,'sample':'fixture','mask':[True,False,False]}
+                  b=dict(a,mask=[False,True,True]);c=dict(a,mask=[True,True,False])
+                  self.assertIs(checkpoint(a,b),a);self.assertIs(checkpoint(a,c),c)
+              def test_comparability(self):
+                  a={'protocol':VERSION,'sample':'fixture','mask':[True]}
+                  with self.assertRaisesRegex(ValueError,'INCOMPARABLE'):checkpoint(a,dict(a,sample='other'))
+              def test_fairness(self):
+                  tasks=[{'key':'a','attempts':1,'horizon_seconds':5},{'key':'b','attempts':0,'horizon_seconds':60},{'key':'c','attempts':0,'horizon_seconds':900}]
+                  self.assertEqual([x['key'] for x in rank(tasks)],['b','c','a'])
+          suite=unittest.defaultTestLoader.loadTestsFromTestCase(Test)
+          result=unittest.TextTestRunner(verbosity=2).run(suite)
+          print('GLM_FINANCE_ADAPTER_QA',json.dumps({'tests':result.testsRun,'failures':len(result.failures),'errors':len(result.errors),'scope':'SYNTHETIC_ONLY','modelCalls':0,'realEUR':0,'certifiedWinners':0}))
+          if not result.wasSuccessful():raise SystemExit(1)
+          PY
