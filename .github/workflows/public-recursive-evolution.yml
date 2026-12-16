@@ -154,7 +154,7 @@ jobs:
                   new.append((float(score),p,fmt(m)))
                   if good(m,100):training.append((float(score),p,fmt(m)))
               new.sort(key=lambda x:x[0],reverse=True)
-              record=dict(symbol=S,generation=g,new_unique=len(new),cumulative_unique=len(seen),duplicates_skipped=attempts-len(new),training_qualified=sum(good(fast(indices(p),o,h,l,240,t,p[4],p[5],p[6],.0039),100) for _,p,_ in new),best_training=new[0][2],seconds=time.perf_counter()-started)
+              record=dict(symbol=S,generation=g,new_unique=len(new),cumulative_unique=len(seen),duplicates_skipped=attempts-len(new),training_qualified=int(sum(bool(good(fast(indices(p),o,h,l,240,t,p[4],p[5],p[6],.0039),100)) for _,p,_ in new)),best_training=new[0][2],seconds=time.perf_counter()-started)
               ledger.append(record);log('RECURSIVE_GENERATION',record)
               with open('/tmp/cvp-recursive-ledger.json','w') as f:json.dump(ledger,f,indent=2)
               if g<4 and not training:
@@ -184,5 +184,5 @@ jobs:
         with:
           name: recursive-ledger-${{ matrix.symbol }}
           path: /tmp/cvp-recursive-ledger.json
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 7
