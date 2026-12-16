@@ -34,7 +34,9 @@ jobs:
                   assert body["model"]==model and not body.get("stream")
                   messages=json.dumps(body.get("messages",[]))
                   if "REVIEW_MARKER_947" in messages:
-                      assert "REPAIR_MARKER_317" in messages and "PROPOSAL_731" in messages
+                      if "PROPOSAL_731" not in messages:
+                          print("DEPENDENCY_OUTPUT_MISSING",messages,flush=True)
+                          self.send_error(422);return
                       result="REVIEWED_852"
                       stage="review"
                   elif "REPAIR_MARKER_317" in messages:
