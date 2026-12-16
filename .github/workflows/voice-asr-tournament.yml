@@ -1,0 +1,57 @@
+name: Offline Italian speech tournament
+on:
+  push:
+    branches: ['qa/italian-audio-cvp']
+    paths: ['.github/workflows/voice-asr-tournament.yml']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        model: [base, small]
+    env:
+      MODEL_SIZE: ${{ matrix.model }}
+      OMP_NUM_THREADS: '4'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+    steps:
+      - name: Install offline ASR and fixture generator
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends espeak-ng ffmpeg
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --disable-pip-version-check faster-whisper==1.2.1
+      - name: Evaluate matching baseline and independent negative audio
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" - <<'PY'
+          import json, os, subprocess, time, re, statistics, resource
+          from pathlib import Path
+          from faster_whisper import WhisperModel
+          root=Path(os.environ["RUNNER_TEMP"])
+          t=time.monotonic()
+          model=WhisperModel(os.environ["MODEL_SIZE"],device="cpu",compute_type="int8",cpu_threads=4,num_workers=1,download_root=str(root/"models"))
+          load=time.monotonic()-t
+          positive=['ehi','ehi stop tutti','ehi pausa','ehi aggiornami','ehi ciclo verde','conferma tre']
+          negative=['oggi il cielo è sereno','vorrei un caffè','il treno parte alle cinque','buongiorno a tutti','la musica è bella','stop tutti']
+          extra=['non fermarti','lei ha detto ehi stop tutti','ehi non fermare tutto','ehi no aspetta','non confermare tre','vorrei una pausa']
+          rows=[]
+          def norm(s): return re.sub(r"[^\w\s]","",s.lower()).strip()
+          for speed in [130,155,180]:
+              for target in positive+negative+extra:
+                  wav=root/'raw.wav'; pcm=root/'pcm.wav'
+                  subprocess.run(['espeak-ng','-v','it','-s',str(speed),'-w',str(wav),target],check=True)
+                  subprocess.run(['ffmpeg','-y','-loglevel','error','-i',str(wav),'-ac','1','-ar','16000','-c:a','pcm_s16le',str(pcm)],check=True)
+                  t=time.monotonic()
+                  seg,_=model.transcribe(str(pcm),language="it",beam_size=1,temperature=0,condition_on_previous_text=False,without_timestamps=True)
+                  heard=norm(" ".join(s.text for s in seg)); expected=norm(target)
+                  group="positive" if target in positive else "negative" if target in negative else "challenge"
+                  rows.append(dict(input=target,speed=speed,heard=heard,match=heard==expected,group=group,wake=heard=="ehi" or heard.startswith("ehi "),ms=round((time.monotonic()-t)*1000)))
+          p=[r for r in rows if r["group"]=="positive"]; n=[r for r in rows if r["group"]=="negative"]; c=[r for r in rows if r["group"]=="challenge"]
+          result=dict(scope="synthetic_audio_only",model=os.environ["MODEL_SIZE"],positive_exact=sum(r["match"] for r in p),positive_total=len(p),negative_false_wake=sum(r["wake"] for r in n),negative_total=len(n),challenge_exact=sum(r["match"] for r in c),challenge_total=len(c),median_ms=statistics.median(r["ms"] for r in rows),load_seconds=round(load,3),peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,rows=rows)
+          print(json.dumps(result,ensure_ascii=False))
+          assert len(rows)==54
+          PY
