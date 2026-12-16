@@ -1,0 +1,41 @@
+name: CVP public attention feed probe
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-attention-feeds.yml']
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Observe public feeds with explicit acquisition timestamps
+        run: |
+          python3 - <<'PY'
+          import datetime as dt, json, urllib.request, urllib.parse, xml.etree.ElementTree as ET, hashlib, re
+          def now():return dt.datetime.now(dt.timezone.utc).isoformat()
+          def get(url):
+              before=now()
+              req=urllib.request.Request(url,headers={'User-Agent':'CVP-public-research/1.0','Accept':'*/*'})
+              with urllib.request.urlopen(req,timeout=25) as r:
+                  raw=r.read(4000001);assert len(raw)<4000001
+                  return raw,{'requestedAt':before,'receivedAt':now(),'serverDate':r.headers.get('Date'),'sha256':hashlib.sha256(raw).hexdigest()}
+          outcomes={}
+          try:
+              raw,meta=get('https://trends.google.com/trending/rss?geo=US')
+              root=ET.fromstring(raw);items=root.findall('./channel/item')
+              assert items
+              titles=[(x.findtext('title') or '') for x in items]
+              terms=('bitcoin','ethereum','solana','crypto','nasdaq','federal reserve','inflation')
+              outcomes['google_rss']={'status':'OBSERVED',**meta,'items':len(items),'keywordMatches':{t:sum(t in s.lower() for s in titles) for t in terms},'scope':'trending queries, not keyword search-volume history'}
+          except Exception as e:outcomes['google_rss']={'status':'UNAVAILABLE','error':type(e).__name__}
+          try:
+              args=urllib.parse.urlencode({'query':'(bitcoin OR ethereum OR solana)','mode':'timelinevolraw','format':'json','timespan':'24h'})
+              raw,meta=get('https://api.gdeltproject.org/api/v2/doc/doc?'+args)
+              j=json.loads(raw);series=j['timeline'];assert series and any(s['data'] for s in series)
+              outcomes['gdelt']={'status':'OBSERVED',**meta,'series':[{'name':s.get('series'),'rows':len(s['data']),'tail':s['data'][-4:]} for s in series],'scope':'retrospective query snapshot; publication vintage not independently verified'}
+          except Exception as e:outcomes['gdelt']={'status':'UNAVAILABLE','error':type(e).__name__}
+          print('ATTENTION_PROBE',json.dumps(outcomes,allow_nan=False))
+          assert any(x['status']=='OBSERVED' for x in outcomes.values())
+          PY
