@@ -1,0 +1,213 @@
+name: CVP public hybrid BTC prospective smoke
+on:
+  push:
+    branches: [public-feed-recursion-test]
+    paths: ['.github/workflows/public-hybrid-forward-smoke.yml']
+permissions:
+  contents: read
+jobs:
+  forecast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: private-ledger-bridge
+    env:
+      SYMBOL: BTCUSDT
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install numerical engine
+        run: |
+          python -m pip install --only-binary=:all: numpy==2.2.6 numba==0.61.2 scikit-learn==1.6.1
+      - name: Fit fixed model, freeze and settle one prospective paper episode
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          python - <<'PY'
+          import os, sys, json, re, time, math, base64, datetime, hashlib, urllib.request, urllib.parse, urllib.error, email.utils, concurrent.futures
+          def fail(code):
+              print(code); sys.exit(1)
+          def now(): return int(time.time()*1000)
+          def stamp(t): return datetime.datetime.fromtimestamp(t/1000,datetime.timezone.utc).isoformat()
+          token=os.environ.get('BRIDGE_TOKEN','').strip()
+          try:
+              c=json.loads(os.environ['BRIDGE_CONFIG']); repo,ref,ledger=[c[k] for k in ('repo','ref','ledger')]
+              assert re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ref)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ledger) and not ledger.startswith('/') and '..' not in ledger.split('/')
+              assert ledger.endswith('/GVP_STATUS.json')
+              assert re.fullmatch(r'(github_pat_[A-Za-z0-9_]+|ghp_[A-Za-z0-9]+)',token)
+          except Exception: fail('CONFIG_INVALID')
+          def api(path,method='GET',body=None):
+              req=urllib.request.Request('https://api.github.com/repos/'+repo+path,data=None if body is None else json.dumps(body).encode(),method=method,headers={'Authorization':'Bearer '+token,'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28','User-Agent':'bounded-paper-research','Content-Type':'application/json'})
+              with urllib.request.urlopen(req,timeout=12) as res:return json.load(res)
+          def get(p):
+              raw=api('/contents/'+urllib.parse.quote(p,safe='/')+'?ref='+urllib.parse.quote(ref,safe=''))
+              return raw['sha'],json.loads(base64.b64decode(raw['content']))
+          def put(p,row,sha=None):
+              body={'message':'Record bounded prospective paper evidence [skip ci]','branch':ref,'content':base64.b64encode((json.dumps(row,indent=2)+'\n').encode()).decode()}
+              if sha:body['sha']=sha
+              api('/contents/'+urllib.parse.quote(p,safe='/'),'PUT',body)
+              actual,check=get(p)
+              if check!=row:raise ValueError('PRIVATE_REREAD_MISMATCH')
+              return actual
+          def valid_state(s):
+              return s.get('mode')=='PAPER_ONLY' and s.get('rules',{}).get('realEUR')==0 and len(s.get('gates',[]))==6
+          def stopped(s):
+              return s.get('overall') in ('STOP','DONE') or all(g.get('status')=='GREEN' for g in s['gates'])
+          try:
+              if api('').get('private') is not True:fail('PRIVATE_TARGET_REQUIRED')
+              _,state=get(ledger)
+              if not valid_state(state) or stopped(state):fail('PAPER_GATE_CLOSED')
+          except Exception:fail('PRIVATE_PREFLIGHT_FAILED')
+          rid=os.environ['GITHUB_RUN_ID']; attempt=os.environ['GITHUB_RUN_ATTEMPT']
+          p=ledger.rsplit('/',1)[0]+'/evidence/recursive/hybrid-forward-'+rid+'-'+attempt+'.json'
+          def public(path,timeout=3):
+              started=now()
+              request=urllib.request.Request('https://data-api.binance.vision/api/v3/'+path,headers={'Accept':'application/json','Cache-Control':'no-cache','User-Agent':'public-paper-research/1.0'})
+              with urllib.request.urlopen(request,timeout=timeout) as response:
+                  result=json.load(response); received=now()
+                  date=response.headers.get('Date')
+                  if not date or received-started>1500 or abs(received-email.utils.parsedate_to_datetime(date).timestamp()*1000)>3000 or int(response.headers.get('Age','0'))!=0:raise ValueError('STALE_HTTP')
+                  return result,started,received
+          def clock():
+              data,started,received=public('time')
+              t=int(data['serverTime'])
+              if abs(t-(started+received)/2)>1000:raise ValueError('CLOCK_SKEW')
+              return t
+          def book():
+              data,started,received=public('depth?symbol=BTCUSDT&limit=5')
+              bid,bsize=map(float,data['bids'][0][:2]);ask,asize=map(float,data['asks'][0][:2]);seq=int(data['lastUpdateId'])
+              if not all(math.isfinite(x) for x in (bid,bsize,ask,asize)) or not (0<bid<=ask and bsize>0 and asize>0 and seq>0):raise ValueError('INVALID_BOOK')
+              return {'bid':bid,'ask':ask,'bidSize':bsize,'askSize':asize,'seq':seq,'started':started,'received':received,'exchangeBookTimestampAvailable':False}
+          try:
+              clock();book()
+          except Exception as e:
+              code='HTTP_'+str(e.code) if isinstance(e,urllib.error.HTTPError) else type(e).__name__
+              put(p,{'schema':'CVP_HYBRID_FORWARD_SMOKE_V1','status':'UNSCORED_FEED_PREFLIGHT','runId':rid,'error':code,'realEUR':0})
+              fail('PUBLIC_FEED_PREFLIGHT_'+code)
+          print('PUBLIC_FEED_PREFLIGHT_OK')
+          import csv,datetime as dt,hashlib,io,itertools,json,os,time,urllib.request,zipfile
+          import numpy as np
+          from numba import njit
+          S=os.environ['SYMBOL']
+          def log(tag,v):print(tag,json.dumps(v,allow_nan=False),flush=True)
+          def fetch(url):
+              with urllib.request.urlopen(url,timeout=30) as r:return r.read(64*1024*1024+1)
+          def archive(period,stamp,start,days):
+              name=f'{S}-1m-{stamp}.zip'
+              url=f'https://data.binance.vision/data/spot/{period}/klines/{S}/1m/{name}'
+              raw=fetch(url);assert len(raw)<=64*1024*1024
+              digest=hashlib.sha256(raw).hexdigest();assert digest==fetch(url+'.CHECKSUM').decode().split()[0].lower()
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  assert len(z.namelist())==1
+                  with z.open(z.namelist()[0]) as f:
+                      rows=[(int(x[0])//1000 if int(x[0])>10**14 else int(x[0]),*map(float,x[1:6]),float(x[8]),float(x[9])) for x in csv.reader(io.TextIOWrapper(f)) if x and x[0].isdigit()]
+              a=np.asarray(rows,dtype=np.float64)
+              assert len(a)==days*1440
+              assert a[0,0]==int(dt.datetime.combine(start,dt.time(),tzinfo=dt.timezone.utc).timestamp()*1000)
+              assert np.all(np.diff(a[:,0])==60000)
+              return a,digest
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.metrics import brier_score_loss,log_loss
+          from concurrent.futures import ThreadPoolExecutor
+          # Complete 2025 through Nov 2026, plus fixed latest completed December days.
+          jobs=[]
+          for year in (2025,2026):
+              for month in range(1,13 if year==2025 else 12):
+                  d=dt.date(year,month,1); end=dt.date(year+(month==12),month%12+1,1)
+                  jobs.append(('monthly',f'{year}-{month:02d}',d,(end-d).days))
+          for day in range(1,16):
+              d=dt.date(2026,12,day);jobs.append(('daily',d.isoformat(),d,1))
+          def load(j):
+              a,sha=archive(*j);return a,(j[1],sha)
+          with ThreadPoolExecutor(max_workers=3) as pool:
+              result=list(pool.map(load,jobs))
+          digests=dict(x[1] for x in result)
+          a=np.concatenate([x[0] for x in result]);del result
+          ts=a[:,0].astype(np.int64)
+          o,h,l,c,v,trades,buy=[np.ascontiguousarray(a[:,i]) for i in range(1,8)]
+          assert np.all(np.isfinite(a)) and np.all(np.diff(ts)==60000) and np.all(l>0) and np.all(l<=np.minimum(o,c)) and np.all(h>=np.maximum(o,c))
+          assert np.all(v>=0) and np.all(buy>=0) and np.all(buy<=v+1e-8)
+          n=len(c)
+          def ixdate(y,m,d):return int(np.searchsorted(ts,int(dt.datetime(y,m,d,tzinfo=dt.timezone.utc).timestamp()*1000)))
+          nov=ixdate(2026,11,1);dec=ixdate(2026,12,1);locked=ixdate(2026,12,8)
+          log('HYBRID_DATA',{'symbol':S,'minutes':n,'firstUtc':dt.datetime.fromtimestamp(ts[0]/1000,dt.timezone.utc).isoformat(),'lastUtc':dt.datetime.fromtimestamp(ts[-1]/1000,dt.timezone.utc).isoformat(),'archiveHashes':digests,'nov':nov,'dec':dec,'locked':locked})
+          def roll(x,k):
+              z=np.concatenate(([0.],np.cumsum(x)));out=np.zeros(n);out[k-1:]=z[k:]-z[:-k];return out
+          ret=np.log(c/o)
+          cols=[]
+          for k in (3,5,15,30,60,240):
+              mom=np.zeros(n);mom[k:]=np.log(c[k:]/c[:-k])
+              total=roll(v,k);bv=roll(buy,k)
+              imb=np.divide(2*bv-total,total,out=np.zeros(n),where=total>0)
+              vol=np.sqrt(np.maximum(roll(ret*ret,k)/k,0))
+              cols.extend([mom,imb,vol,np.log1p(roll(trades,k)/k)])
+          hour=(ts//60000)%1440;phase=hour*2*np.pi/1440
+          cols.extend([np.sin(phase),np.cos(phase)])
+          X=np.column_stack(cols).astype(np.float32);del cols
+          assert np.all(np.isfinite(X))
+          hold=30; primary=.001
+          def split(lo,hi):return np.arange(max(lo,240),hi-hold-2,5,dtype=np.int64)
+          old=split(240,nov);recent=split(nov,dec)
+          def y(idx):return (o[idx+2+hold]/o[idx+2]*(1-primary)-1>0).astype(np.int8)
+          models={}
+          for arm in ('historical','recent','hybrid'):
+              if arm=='historical': idx=old;w=None
+              elif arm=='recent':idx=recent;w=None
+              else:
+                  idx=np.concatenate((old,recent))
+                  w=np.concatenate((np.full(len(old),len(idx)/(2*len(old))),np.full(len(recent),len(idx)/(2*len(recent)))))
+              scaler=StandardScaler().fit(X[idx],sample_weight=w)
+              model=LogisticRegression(C=.1,max_iter=150,solver='lbfgs',random_state=0).fit(scaler.transform(X[idx]),y(idx),sample_weight=w)
+              models[arm]=(scaler,model)
+          # Use exact same market and feature definitions as training, closed minutes only.
+          cutoff=clock()//60000*60000
+          raw,_,observed=public('klines?symbol=BTCUSDT&interval=1m&limit=241&endTime='+str(cutoff-1))
+          assert len(raw)==241
+          arr=np.asarray([(int(x[0]),*map(float,x[1:6]),float(x[8]),float(x[9])) for x in raw],dtype=np.float64)
+          assert np.all(np.isfinite(arr)) and np.all(np.diff(arr[:,0])==60000) and arr[-1,0]==cutoff-60000
+          lo,hh,ll,lc,lv,lt,lb=[arr[:,i] for i in range(1,8)]
+          assert np.all(ll>0) and np.all(ll<=np.minimum(lo,lc)) and np.all(hh>=np.maximum(lo,lc)) and np.all(lv>=0) and np.all(lb>=0) and np.all(lb<=lv+1e-8)
+          features=[]
+          for k in (3,5,15,30,60,240):
+              total=lv[-k:].sum()
+              features.extend([np.log(lc[-1]/lc[-1-k]),(2*lb[-k:].sum()-total)/total if total>0 else 0.,np.sqrt(np.mean(np.log(lc[-k:]/lo[-k:])**2)),np.log1p(lt[-k:].sum()/k)])
+          phase=((int(arr[-1,0])//60000)%1440)*2*np.pi/1440
+          features.extend([np.sin(phase),np.cos(phase)])
+          live=np.asarray(features,dtype=np.float32).reshape(1,-1)
+          assert live.shape[1]==X.shape[1] and np.all(np.isfinite(live))
+          predictions={arm:float(model.predict_proba(scaler.transform(live))[0,1]) for arm,(scaler,model) in models.items()}
+          entryAt=cutoff+60000; exitAt=entryAt+hold*60000
+          row={'schema':'CVP_HYBRID_FORWARD_SMOKE_V1','status':'FROZEN','runId':rid,'mode':'PAPER_ONLY','symbol':S,'holdMinutes':hold,'lastClosedBar':int(arr[-1,0]),'entryAt':entryAt,'exitAt':exitAt,'frozenAt':now(),'predictions':predictions,'threshold':.65,'action':'LONG' if predictions['hybrid']>=.65 else 'CASH','features':features,'baselineHistoricalThreshold':.70,'selection':'Exploratory candidate selected after December historical comparison; this is a new forward observation, not certification.','feeScenarios':[.0004,.001,.0024,.0039],'extraSlippagePerSide':.0005,'allocationUSDT':10,'realEUR':0,'officialEURUnchanged':True,'bookTimestampAvailable':False,'trainingLastUtc':'2026-11-30T23:59:00Z'}
+          if now()>=entryAt-5000:fail('FREEZE_DEADLINE_TOO_CLOSE')
+          sha=put(p,row)
+          if now()>=entryAt:
+              row.update(status='UNSCORED_FREEZE_LATE');put(p,row,sha);fail('FREEZE_LATE')
+          print('HYBRID_FORWARD_FROZEN_PRIVATE')
+          def at(deadline):
+              while now()<deadline:time.sleep(min(.2,max(0,(deadline-now())/1000)))
+              b=book()
+              if b['started']<deadline or b['received']>deadline+1500:raise ValueError('MISSED_TIMELY_QUOTE')
+              return b
+          try:
+              entry=at(entryAt)
+              row.update(status='ENTRY_OBSERVED',entry=entry)
+              sha=put(p,row,sha)
+              exit=at(exitAt)
+              if exit['seq']<=entry['seq']:raise ValueError('STALE_SEQUENCE')
+              returns=[]
+              for cost in row['feeScenarios']:
+                  qty=10/(entry['ask']*(1+.0005))
+                  if qty>min(entry['askSize'],exit['bidSize']):continue
+                  r=exit['bid']/entry['ask']*(1-.0005)/(1+.0005)*(1-cost)-1
+                  returns.append({'costBeyondSpread':cost,'net':r,'paperStrategyNet':r if row['action']=='LONG' else 0})
+              row.update(status='SETTLED_EXPLORATORY' if returns else 'UNSCORED_DEPTH',exit=exit,returns=returns,settledAt=now(),certified=False)
+          except Exception as e:
+              row.update(status='UNSCORED_QUOTE',error=type(e).__name__,settledAt=now())
+          put(p,row,sha)
+          print('HYBRID_FORWARD_RESULT',row['status'],row['action'],'CERTIFIED',False)
+          PY
