@@ -1,0 +1,63 @@
+name: Freefall native ASR Italian tournament
+on:
+  push:
+    branches: ['qa/italian-audio-cvp']
+    paths: ['.github/workflows/freefall-asr-qa.yml']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        model: ['parakeet:v3','canary:180m-flash']
+    env:
+      MODEL_SPEC: ${{ matrix.model }}
+      OMP_NUM_THREADS: '4'
+    steps:
+      - name: Install pinned public Freefall and speech dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends espeak-ng ffmpeg
+          git init "$RUNNER_TEMP/freefall"
+          git -C "$RUNNER_TEMP/freefall" remote add origin https://github.com/walidboulanouar/freefall.git
+          git -C "$RUNNER_TEMP/freefall" fetch --depth 1 origin 2c67a77efcbe2b9241bc88e3819b78595f016530
+          git -C "$RUNNER_TEMP/freefall" checkout --detach FETCH_HEAD
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --disable-pip-version-check "$RUNNER_TEMP/freefall[local-stt]"
+      - name: Download verified weights and measure actual CPU inference
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" - <<'PY'
+          import json,os,subprocess,time,wave,re,statistics,resource
+          from pathlib import Path
+          from freefall.audio.local_speech import install,Model
+          root=Path(os.environ['RUNNER_TEMP'])
+          spec=os.environ['MODEL_SPEC']
+          t=time.monotonic()
+          install(spec,copies=[])
+          model=Model(spec)
+          load=time.monotonic()-t
+          positive=['ehi','ehi stop tutti','ehi pausa','ehi aggiornami','ehi ciclo verde','conferma tre']
+          negative=['oggi il cielo è sereno','vorrei un caffè','il treno parte alle cinque','buongiorno a tutti','la musica è bella','stop tutti']
+          extra=['non fermarti','lei ha detto ehi stop tutti','ehi non fermare tutto','ehi no aspetta','non confermare tre','vorrei una pausa']
+          rows=[]
+          def norm(s): return re.sub(r"[^\w\s]","",s.lower()).strip()
+          for speed in [130,155,180]:
+              for target in positive+negative+extra:
+                  wav=root/'raw.wav'; pcm=root/'pcm.wav'
+                  subprocess.run(['espeak-ng','-v','it','-s',str(speed),'-w',str(wav),target],check=True)
+                  subprocess.run(['ffmpeg','-y','-loglevel','error','-i',str(wav),'-ac','1','-ar','16000','-c:a','pcm_s16le',str(pcm)],check=True)
+                  with wave.open(str(pcm),'rb') as f:
+                      assert f.getframerate()==16000 and f.getnchannels()==1 and f.getsampwidth()==2
+                      audio=f.readframes(f.getnframes())
+                  t=time.monotonic()
+                  heard=norm(model.transcribe(audio,16000,"it"))
+                  group="positive" if target in positive else "negative" if target in negative else "challenge"
+                  rows.append(dict(input=target,speed=speed,heard=heard,match=heard==norm(target),group=group,wake=heard=="ehi" or heard.startswith("ehi "),ms=round((time.monotonic()-t)*1000)))
+          p=[r for r in rows if r["group"]=="positive"]; n=[r for r in rows if r["group"]=="negative"]; c=[r for r in rows if r["group"]=="challenge"]
+          print(json.dumps(dict(scope="synthetic_audio_only",model=spec,positive_exact=sum(r["match"] for r in p),positive_total=len(p),negative_false_wake=sum(r["wake"] for r in n),negative_total=len(n),challenge_exact=sum(r["match"] for r in c),challenge_total=len(c),median_ms=statistics.median(r["ms"] for r in rows),load_seconds=round(load,3),peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,rows=rows),ensure_ascii=False))
+          assert len(rows)==54
+          PY
