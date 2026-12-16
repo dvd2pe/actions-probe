@@ -62,33 +62,44 @@ jobs:
               body={'message':'Record bounded private bridge smoke evidence [skip ci]','branch':ref,'content':base64.b64encode((json.dumps(row,indent=2)+'\n').encode()).decode()}
               if sha: body['sha']=sha
               return api('/contents/'+urllib.parse.quote(path,safe='/'),'PUT',body)
+          stage='REPO_METADATA'
           try:
-              assert api('')['private'] is True
+              metadata=api('')
+              if metadata.get('private') is not True: fail('BRIDGE_TARGET_NOT_PRIVATE')
+              print('BRIDGE_PRIVATE_REPO_OK')
+              stage='LEDGER_READ'
               raw=get(ledger); s=decode(raw)
-              assert s.get('mode')=='PAPER_ONLY' and s['rules']['realEUR']==0 and len(s['gates'])==6
+              stage='LEDGER_VALIDATION'
+              if not (s.get('mode')=='PAPER_ONLY' and s.get('rules',{}).get('realEUR')==0 and len(s.get('gates',[]))==6): fail('BRIDGE_LEDGER_SCHEMA_INVALID')
+              print('BRIDGE_LEDGER_READ_OK')
               hop=os.environ['HOP']; rid=os.environ['GITHUB_RUN_ID']
               now=datetime.datetime.now(datetime.timezone.utc).isoformat()
               row={'runId':rid,'observedAt':now,'ledgerSha':raw['sha'],'gateCount':6,'realEUR':0}
               if hop=='1':
+                  stage='MARKER_CHECK'
                   try: get(marker)
                   except urllib.error.HTTPError as ex:
                       if ex.code!=404: raise
                   else: fail('PRIVATE_PROBE_ALREADY_EXISTS')
                   state={'schema':'PRIVATE_BRIDGE_SMOKE_V1','mode':'PAPER_ONLY','hops':[row],'certified':False,'limits':'bounded bridge transport proof only; not financial validation or continuous worker'}
+                  stage='MARKER_CREATE'
                   put(marker,state)
               elif hop=='2':
+                  stage='MARKER_READ'
                   old=get(marker);state=decode(old)
                   assert state['schema']=='PRIVATE_BRIDGE_SMOKE_V1' and len(state['hops'])==1 and state['hops'][0]['runId']!=rid
                   row['parentRunId']=state['hops'][0]['runId']
                   state['hops'].append(row)
+                  stage='MARKER_UPDATE'
                   put(marker,state,old['sha'])
               else: fail('INVALID_HOP')
+              stage='MARKER_REREAD'
               reread=decode(get(marker))
               assert reread==state
               print('PRIVATE_LEDGER_READ_AND_EVIDENCE_WRITE_OK')
               print('BOUNDED_HOP_OK',hop)
-          except urllib.error.HTTPError as e: fail('BRIDGE_HTTP_'+str(e.code))
-          except Exception: fail('BRIDGE_VERIFICATION_FAILED')
+          except urllib.error.HTTPError as e: fail('BRIDGE_HTTP_'+str(e.code)+'_'+stage)
+          except Exception as e: fail('BRIDGE_VERIFICATION_FAILED_'+stage+'_'+type(e).__name__)
           PY
       - name: Dispatch second worker after private persistence
         if: success() && env.HOP == '1'
