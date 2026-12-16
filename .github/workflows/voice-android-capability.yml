@@ -17,6 +17,7 @@ jobs:
           test -c /dev/kvm || { echo KVM_ABSENT; exit 69; }
           sudo chmod a+rw /dev/kvm
           echo KVM_PRESENT
+      - uses: android-actions/setup-android@v3
       - name: Install public Android SDK and boot disposable emulator
         run: |
           set -euo pipefail
