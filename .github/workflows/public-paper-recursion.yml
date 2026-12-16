@@ -2,7 +2,7 @@ name: CVP recursive public-market paper research
 on:
   push:
     branches: [public-feed-recursion-test]
-    paths: ['.github/workflows/public-paper-recursion.yml']
+    paths: ['.cvp-paper-start']
   workflow_dispatch:
     inputs:
       hop:
@@ -73,6 +73,7 @@ jobs:
           horizon=[60,300,900][(int(hop)-1)%3]
           root=ledger.rsplit('/',1)[0]+'/evidence/recursive/'
           p=root+'hosted-paper-'+rid+'-'+attempt+'.json'
+          proof={}
           try:
               if api('').get('private') is not True:fail('PRIVATE_TARGET_REQUIRED')
               ledger_sha,s=get(ledger)
@@ -185,14 +186,38 @@ jobs:
           # Keep each raw wallet shard below the Contents API inline content limit.
           # The settled manifest stays small; never emit private data to public logs.
           def encode(x):return (json.dumps(x,indent=2)+'\n').encode()
+          def identity(kind,item):
+              if kind=='userFillsByTime':
+                  return (str(item['coin']),str(item['tid']))
+              return (str(item['time']),str(item['hash']),str(item['delta']['coin']))
           def save_wallet_parts(results):
               manifests=[]
+              previous=proof.get('winnerResearch',[])
               for wi,w in enumerate(results):
                   meta={k:v for k,v in w.items() if k not in ('userFillsByTime','userFunding')}
                   meta['parts']=[]
+                  cache={}; prior_ids={}; comparable=False
+                  if wi<len(previous) and previous[wi].get('wallet')==w.get('wallet') and previous[wi].get('status')=='RAW_FILLS_AND_FUNDING_OBSERVED':
+                      try:
+                          for old in previous[wi].get('parts',[]):
+                              if not old['path'].startswith(root):raise ValueError('CACHE_PATH')
+                              sha,record=get(old['path'])
+                              digest=hashlib.sha256(encode(record)).hexdigest()
+                              if sha!=old['sha'] or digest!=old['sha256'] or len(record['items'])!=old['count'] or record['walletIndex']!=wi or record['kind']!=old['kind']:raise ValueError('CACHE_INTEGRITY')
+                              cache[digest]=old
+                              prior_ids.setdefault(old['kind'],set()).update(identity(old['kind'],x) for x in record['items'])
+                          for kind in ('userFillsByTime','userFunding'):
+                              if len(prior_ids.get(kind,set()))!=previous[wi].get(kind+'Count',-1):raise ValueError('CACHE_COUNT')
+                          comparable=True
+                      except Exception:
+                          cache={};prior_ids={};comparable=False
+                  meta['incrementalAudit']={'comparableToPreviousCapture':comparable,'reusedShards':0,'newShards':0,'counts':{}}
                   for kind in ('userFillsByTime','userFunding'):
                       items=w.get(kind,[])
                       if not isinstance(items,list):raise ValueError('WALLET_INVALID')
+                      current_ids=set(identity(kind,x) for x in items)
+                      old_ids=prior_ids.get(kind,set())
+                      meta['incrementalAudit']['counts'][kind]={'uniqueInCapture':len(current_ids),'notInPreviousCapture':len(current_ids-old_ids) if comparable else None,'repeatedFromPreviousCapture':len(current_ids&old_ids) if comparable else None}
                       chunk=[]; chunks=[]
                       for item in items:
                           candidate=chunk+[item]
@@ -204,9 +229,15 @@ jobs:
                       for ci,part in enumerate(chunks):
                           if len(encode(part))>350000:raise ValueError('WALLET_PART_OVERSIZE')
                           record={'kind':kind,'walletIndex':wi,'chunk':ci,'items':part}
-                          name=p[:-5]+f'-wallet-{wi}-{kind}-{ci}.json'
-                          part_sha=put(name,record)
-                          meta['parts'].append({'path':name,'sha':part_sha,'sha256':hashlib.sha256(encode(record)).hexdigest(),'count':len(part),'kind':kind})
+                          digest=hashlib.sha256(encode(record)).hexdigest()
+                          if digest in cache:
+                              meta['parts'].append(dict(cache[digest]))
+                              meta['incrementalAudit']['reusedShards']+=1
+                          else:
+                              name=p[:-5]+f'-wallet-{wi}-{kind}-{ci}.json'
+                              part_sha=put(name,record)
+                              meta['parts'].append({'path':name,'sha':part_sha,'sha256':digest,'count':len(part),'kind':kind})
+                              meta['incrementalAudit']['newShards']+=1
                       meta[kind+'Count']=len(items)
                   manifests.append(meta)
               return manifests
@@ -231,6 +262,7 @@ jobs:
                   if retry==4:fail('SETTLEMENT_LEDGER_FAILED_'+err(e))
                   time.sleep(2**retry)
           print('PAPER_BATCH_SETTLED_PRIVATE')
+          print('WALLET_SHARDS_REUSED',sum(w['incrementalAudit']['reusedShards'] for w in row['winnerResearch']))
           print('VALID_PUBLIC_PAIRS',len(valid),'MODELED_CLOSES',len(closed))
           if not stopped(s):
               if not valid:time.sleep(60)
