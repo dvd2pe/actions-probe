@@ -1,0 +1,128 @@
+name: Public extended intraday strategy tournament
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-extended-intraday.yml']
+permissions:
+  contents: read
+concurrency:
+  group: public-extended-intraday
+  cancel-in-progress: false
+jobs:
+  audit:
+    strategy:
+      fail-fast: false
+      matrix:
+        symbol: [BTCUSDT, ETHUSDT]
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      SYMBOL: ${{ matrix.symbol }}
+    steps:
+      - name: Acquire extended public spot history and test fixed-exit policies
+        run: |
+          python3 - <<'PY'
+          import bisect,calendar,collections,csv,datetime,hashlib,io,itertools,json,math,os,statistics,time,urllib.request,zipfile
+          from datetime import timezone
+          S=os.environ['SYMBOL']; BASE=.0024; STRESS=.0039
+          def log(tag,obj):print(tag,json.dumps(obj,sort_keys=True),flush=True)
+          def fetch(url):
+              with urllib.request.urlopen(url,timeout=45) as r:
+                  return r.read(64*1024*1024+1)
+          today=datetime.datetime.now(timezone.utc)
+          months=[]
+          for k in range(6,0,-1):
+              y,m=divmod(today.year*12+today.month-1-k,12)
+              months.append((y,m+1))
+          rows=[]
+          for y,m in months:
+              filename=f'{S}-1m-{y:04d}-{m:02d}.zip'
+              url=f'https://data.binance.vision/data/spot/monthly/klines/{S}/1m/{filename}'
+              raw=fetch(url);assert len(raw)<=64*1024*1024
+              expected=fetch(url+'.CHECKSUM').decode().split()[0].lower()
+              assert hashlib.sha256(raw).hexdigest()==expected,'archive checksum mismatch'
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  names=z.namelist();assert len(names)==1
+                  parsed=[]
+                  with z.open(names[0]) as f:
+                      for x in csv.reader(io.TextIOWrapper(f)):
+                          if not x or not x[0].isdigit():continue
+                          t=int(x[0]); t=t//1000 if t>10**14 else t
+                          parsed.append((t,*map(float,x[1:6])))
+              assert len(parsed)==calendar.monthrange(y,m)[1]*1440
+              assert parsed[0][0]==int(datetime.datetime(y,m,1,tzinfo=timezone.utc).timestamp()*1000)
+              rows.extend(parsed)
+              log('ARCHIVE_OK',dict(symbol=S,month=f'{y}-{m:02d}',candles=len(parsed),sha256=expected))
+          assert all(b[0]-a[0]==60000 for a,b in zip(rows,rows[1:]))
+          ts,o,high,low,c,v=map(list,zip(*rows)); n=len(rows)
+          assert all(0<l<=min(a,b)<=max(a,b)<=h for a,b,h,l in zip(o,c,high,low))
+          log('HISTORY_OK',dict(symbol=S,candles=n,days=n/1440,first=ts[0],last=ts[-1],gaps=0))
+          # Three independent generic long-only families, no derivatives.
+          # Signal computed from closed candles, entry at open two bars later.
+          signals=collections.defaultdict(list)
+          for i in range(60,n):
+              f=c[i]/c[i-5]-1; slow=c[i]/c[i-60]-1
+              for a in (.002,.004):
+                  if f<=-a and slow>0:signals['dip',a].append(i)
+                  if f>=a and slow>0:signals['trend',a].append(i)
+                  if f<=-a and slow<0:signals['reversal',a].append(i)
+          def replay(lo,hi,key,tp,sl,hold):
+              ix=signals[key];j=bisect.bisect_left(ix,lo);out=[]
+              while j<len(ix):
+                  i=ix[j];a=i+2;end=a+hold
+                  if end>=hi:break
+                  entry=o[a];target=entry*(1+tp);stop=entry*(1-sl)
+                  b=end;exit=o[end]
+                  for k in range(a,end):
+                      # Conservative intrabar ambiguity: stop wins; adverse gap
+                      # uses observed open, favorable gap does not improve target.
+                      if o[k]<=stop:b=k;exit=o[k];break
+                      if low[k]<=stop:b=k;exit=stop;break
+                      if high[k]>=target:b=k;exit=target;break
+                  out.append((ts[a],ts[b]+60000 if b<end else ts[b],exit/entry-1))
+                  j=bisect.bisect_left(ix,b+1,j+1)
+              return out
+          def stats(rs,cost):
+              x=[r[2]-cost for r in rs];n=len(x);w=sum(a>0 for a in x)
+              p=w/n if n else 0;g=sum(a for a in x if a>0);l=-sum(a for a in x if a<0)
+              eq=peak=100.;dd=0
+              for a in x: eq*=1+a;peak=max(peak,eq);dd=max(dd,1-eq/peak)
+              z=1.96; lower=(p+z*z/(2*n)-z*math.sqrt(p*(1-p)/n+z*z/(4*n*n)))/(1+z*z/n) if n else None
+              return dict(n=n,win=p if n else None,net_pct=eq-100,pf=g/l if l else None,mean_pct=statistics.mean(x)*100 if n else None,realized_dd_pct=dd*100,wilson_lower=lower)
+          def good(m,min_n):
+              return m['n']>=min_n and m['win']>=.75 and m['net_pct']>0 and (m['pf'] is None or m['pf']>=1.2) and m['realized_dd_pct']<=10
+          def rolling(rs,start,end):
+              res={}
+              for days,min_n in [(1,3),(7,20),(30,100),(90,300),(180,600),(365,1000)]:
+                  span=days*86400000
+                  windows=covered=passed=0;worst=None
+                  for stop in range(start+span,end+1,86400000):
+                      m=stats([r for r in rs if r[0]>=stop-span and r[1]<=stop],BASE)
+                      windows+=1
+                      if m['n']<min_n:continue
+                      covered+=1;worst=m['win'] if worst is None else min(worst,m['win'])
+                      passed+=good(m,min_n)
+                  res[str(days)]=dict(windows=windows,covered=covered,passed=passed,worst_win=worst,status='INSUFFICIENT_HISTORY' if not windows else 'PASS' if passed==windows else 'NOT_CERTIFIED')
+              return res
+          cut1=int(n*.30);cut2=int(n*.40); candidates=[]; tried=0
+          for family,threshold,(tp,sl),hold in itertools.product(('dip','trend','reversal'),(.002,.004),((.006,.006),(.008,.015),(.012,.008)),(15,60,240)):
+              tried+=1;key=(family,threshold)
+              tr=stats(replay(60,cut1,key,tp,sl,hold),STRESS)
+              if not good(tr,100):continue
+              va=stats(replay(cut1,cut2,key,tp,sl,hold),STRESS)
+              if not good(va,30):continue
+              candidates.append((va['mean_pct'],key,tp,sl,hold,tr,va))
+          log('SELECTION',dict(symbol=S,configurations=tried,qualified=len(candidates)))
+          # Frozen top rule per family and holding horizon, no test-set selection.
+          frozen={}
+          for x in candidates:
+              k=(x[1][0],x[4])
+              if k not in frozen or x[0]>frozen[k][0]:frozen[k]=x
+          results=[]
+          for _,key,tp,sl,hold,tr,va in frozen.values():
+              rr=replay(cut2,n,key,tp,sl,hold);m=stats(rr,BASE);stress=stats(rr,STRESS)
+              roll=rolling(rr,ts[cut2],ts[-1])
+              result=dict(symbol=S,family=key[0],threshold=key[1],tp=tp,sl=sl,hold=hold,train=tr,validation=va,test=m,stress=stress,rolling=roll,test_days=(ts[-1]-ts[cut2])/86400000)
+              results.append(result);log('EXTENDED_RESULT',result)
+          log('EXTENDED_SUMMARY',dict(symbol=S,configurations=tried,qualified=len(candidates),locked_test=len(results),positive_75_min100=sum(good(r['test'],100) and good(r['stress'],100) for r in results),rolling_1_7_30=sum(good(r['test'],100) and good(r['stress'],100) and all(r['rolling'][d]['status']=='PASS' for d in ('1','7','30')) for r in results),certified=0))
+          PY
