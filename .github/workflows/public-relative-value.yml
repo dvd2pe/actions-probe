@@ -1,0 +1,123 @@
+name: CVP public relative value laboratory
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-relative-value.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        symbol: [ETHUSDT, SOLUSDT]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SYMBOL: ${{ matrix.symbol }}
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned binary ML engine
+        run: |
+          python -m pip install --only-binary=:all: numpy==2.2.6 numba==0.61.2
+      - name: Train causal intermarket models and freeze validation-selected policies
+        run: |
+          python - <<'PY'
+          import calendar,csv,datetime,hashlib,io,json,os,time,urllib.request,zipfile
+          import numpy as np
+          from numba import njit
+          S=os.environ['SYMBOL']; OTHER='BTCUSDT'
+          def log(k,v):print(k,json.dumps(v,allow_nan=False),flush=True)
+          def fetch(url):
+              with urllib.request.urlopen(url,timeout=45) as r:return r.read(64*1024*1024+1)
+          today=datetime.datetime.now(datetime.timezone.utc)
+          def history(symbol):
+              rows=[]
+              for k in range(12,0,-1):
+                  y,m=divmod(today.year*12+today.month-1-k,12);m+=1
+                  fn=f'{symbol}-1m-{y:04d}-{m:02d}.zip'
+                  url=f'https://data.binance.vision/data/spot/monthly/klines/{symbol}/1m/{fn}'
+                  raw=fetch(url);assert len(raw)<=64*1024*1024
+                  assert hashlib.sha256(raw).hexdigest()==fetch(url+'.CHECKSUM').decode().split()[0].lower()
+                  month=[]
+                  with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                      assert len(z.namelist())==1
+                      with z.open(z.namelist()[0]) as f:
+                          for x in csv.reader(io.TextIOWrapper(f)):
+                              if not x or not x[0].isdigit():continue
+                              t=int(x[0]);t=t//1000 if t>10**14 else t
+                              month.append((t,*map(float,x[1:6])))
+                  assert len(month)==calendar.monthrange(y,m)[1]*1440
+                  rows.extend(month)
+              a=np.asarray(rows,dtype=np.float64)
+              assert np.all(np.diff(a[:,0])==60000)
+              assert np.all(a[:,3]>0) and np.all(a[:,3]<=np.minimum(a[:,1],a[:,4])) and np.all(a[:,2]>=np.maximum(a[:,1],a[:,4]))
+              return a
+          a=history(S);b=history(OTHER);assert np.array_equal(a[:,0],b[:,0])
+          n=len(a);ts=a[:,0].astype(np.int64);op=a[:,1];c=a[:,4];oc=b[:,4]
+          log('ML_HISTORY',dict(symbol=S,reference=OTHER,aligned_rows=n,days=n/1440))
+          # Original relative-value diagnostic: equal-notional opposing legs,
+          # gross exposure 1x, not a claim that spot shorting is executable.
+          # Use log-price ratio and trailing statistics excluding current bar.
+          import itertools
+          x=np.log(c)-np.log(oc);op2=b[:,1];n=len(x);t=int(.45*n);u=int(.60*n)
+          def prior_avg(a,k):
+              z=np.concatenate(([0.],np.cumsum(a)));out=np.zeros(n);out[k:]=(z[k:n]-z[:n-k])/k;return out
+          features={}
+          for k in (15,60,240,1440,10080):
+              m=prior_avg(x,k);sd=np.sqrt(np.maximum(0,prior_avg(x*x,k)-m*m))
+              z=(x-m)/np.maximum(sd,1e-8)
+              for threshold in (1.,1.5,2.,2.5,3.):
+                  for family in ('reversion','momentum'):
+                      mask=(np.abs(z)>=threshold);mask[:k]=False
+                      ix=np.flatnonzero(mask);d=np.sign(z[ix])*(-1 if family=='reversion' else 1)
+                      features[(k,threshold,family)]=(ix,d)
+          @njit
+          def replay(ix,ds,lo,hi,hold,cost):
+              count=win=0;eq=peak=1.;dd=gp=gl=0.;last=-1
+              for q in range(len(ix)):
+                  i=ix[q];a=i+2;j=a+hold
+                  if a<lo or a<=last:continue
+                  if j>=hi:break
+                  r=.5*ds[q]*(op[j]/op[a]-op2[j]/op2[a])-cost
+                  count+=1
+                  if r>0:win+=1;gp+=r
+                  else:gl-=r
+                  eq*=1+r;peak=max(peak,eq);dd=max(dd,1-eq/peak);last=j
+              return count,win,eq-1,dd,gp,gl
+          def fmt(m):
+              n,w,r,dd,g,l=m
+              return dict(n=int(n),win=float(w/n) if n else None,net_pct=float(r*100),dd_pct=float(dd*100),pf=float(g/l) if l else None)
+          def good(m,minn):
+              return m[0]>=minn and m[1]/m[0]>=.75 and m[2]>0 and m[3]<=.10 and (m[5]==0 or m[4]/m[5]>=1.2)
+          tested=0;trainpass=0;selected=[];sensitivity={str(bp):0 for bp in (9,24,39)}
+          start=time.perf_counter()
+          for key,(ix,ds) in features.items():
+              for hold in (5,15,30,60,240,1440):
+                  tested+=1
+                  for bp in (9,24,39):
+                      # Cost is proportional to total gross exposure, both legs included.
+                      m=replay(ix,0,t,hold,bp/10000)
+                      if good(m,100):sensitivity[str(bp)]+=1
+                  tr=replay(ix,0,t,hold,.0039)
+                  if not good(tr,100):continue
+                  trainpass+=1
+                  va=replay(ix,t,u,hold,.0039)
+                  if good(va,30):selected.append((float(va[2]),key,hold,fmt(tr),fmt(va)))
+          frozen={}
+          for a in selected:
+              key=(a[1][-1],a[2])
+              if key not in frozen or a[0]>frozen[key][0]:frozen[key]=a
+          results=[]
+          for _,key,hold,tr,va in frozen.values():
+              ix,ds=features[key]
+              m=replay(ix,u,n,hold,.0024);stress=replay(ix,u,n,hold,.0039)
+              row=dict(policy=key,hold=hold,train=tr,validation=va,test=fmt(m),stress=fmt(stress))
+              results.append(row);log('RELATIVE_RESULT',row)
+          log('RELATIVE_SUMMARY',dict(symbol=S,reference=OTHER,policies=tested,training_qualified_by_cost=sensitivity,training_pass=trainpass,validation_pass=len(selected),locked_test=len(results),positive_75_min100=sum(r['test']['n']>=100 and r['test']['win']>=.75 and r['test']['net_pct']>0 and r['stress']['win']>=.75 and r['stress']['net_pct']>0 for r in results),seconds=time.perf_counter()-start,certified=0))
+          PY
