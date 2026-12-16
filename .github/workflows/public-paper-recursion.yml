@@ -140,6 +140,55 @@ jobs:
               return 5
           challenger_checks=challenge_checks()
           print('CHALLENGER_V2_SYNTHETIC_CHECKS',challenger_checks)
+          # Predeclared finite hypothesis queue. No model promotion, no live orders.
+          # The least-observed rule is selected using only the preceding settled receipt.
+          research_protocol='V3_COVERAGE_BALANCED_FIXED'
+          research_names=['v3_scaled_trend','v3_scaled_reversal','v3_range_breakout','v3_depth_confirmation']
+          def select_research(counts,h):
+              return min(research_names,key=lambda k:(counts[str(h)][k]['observed'],research_names.index(k)))
+          def research_signal(name,a,b):
+              hurdle=(1+.0005)/(1-.0005)*(1+slip)/(1-slip)*b['ask']/b['bid']-1
+              m=a[10][4]/a[5][4]-1;last=a[10][4]/a[9][4]-1
+              returns=[a[i][4]/a[i-1][4]-1 for i in range(1,11)]
+              scale=max(.0002,math.sqrt(sum(x*x for x in returns)/len(returns))*math.sqrt(5))
+              share=b['bidSize']/(b['bidSize']+b['askSize'])
+              current=sum(x[5] for x in a[6:]);prior=sum(x[5] for x in a[1:6])
+              if hurdle>.004:return False
+              rules={'v3_scaled_trend':m>.75*scale and last>0 and share>=.50,
+                     'v3_scaled_reversal':m<-.75*scale and last>0 and share>=.55,
+                     'v3_range_breakout':a[10][4]>max(x[2] for x in a[5:10]) and prior>0 and current>=prior and share>=.55,
+                     'v3_depth_confirmation':m>0 and share>=.65 and prior>0 and current>=prior}
+              return rules[name]
+          def blank_research():
+              return {str(h):{k:{'observed':0,'closed':0,'cash':0,'unscored':0,'positive':0} for k in research_names} for h in (60,300,900)}
+          def research_checks():
+              c=blank_research();assert select_research(c,60)==research_names[0]
+              c['60'][research_names[0]]['observed']=3
+              assert select_research(c,60)==research_names[1]
+              assert select_research(c,300)==research_names[0]
+              bars=[[i*60,100,100,100,100,10] for i in range(11)]
+              book={'bid':100.,'ask':100.01,'bidSize':9.,'askSize':1.}
+              assert not any(research_signal(k,bars,book) for k in research_names)
+              bars[-1]=[600,100,101,100,101,20]
+              assert research_signal('v3_range_breakout',bars,book)
+              assert not any(research_signal(k,bars,dict(book,ask=110)) for k in research_names)
+              return 6
+          research_checks_passed=research_checks()
+          prior_research=proof.get('adaptiveResearch')
+          counts=blank_research()
+          if prior_research is not None:
+              if prior_research.get('protocol')!=research_protocol:fail('RESEARCH_CHECKPOINT_IDENTITY')
+              old_counts=prior_research.get('counts')
+              if not isinstance(old_counts,dict) or set(old_counts)!=set(counts):fail('RESEARCH_CHECKPOINT_SCHEMA')
+              for h,arms in counts.items():
+                  if not isinstance(old_counts[h],dict) or set(old_counts[h])!=set(arms):fail('RESEARCH_CHECKPOINT_SCHEMA')
+                  for k,v in arms.items():
+                      old=old_counts[h][k]
+                      if not isinstance(old,dict) or set(old)!=set(v) or any(type(x) is not int or x<0 for x in old.values()):fail('RESEARCH_CHECKPOINT_SCHEMA')
+                      if old['observed']!=old['closed']+old['cash']+old['unscored'] or old['positive']>old['closed']:fail('RESEARCH_CHECKPOINT_COUNTS')
+                      v.update(old)
+          selected_research=select_research(counts,horizon)
+          print('CVP_RESEARCH_SELECTED',selected_research,'HORIZON',horizon,'CHECKS',research_checks_passed)
           def entry_once(pair):
               stage='candles'
               try:
@@ -158,7 +207,7 @@ jobs:
                   challengers,features=challenge(a,b)
                   # Signal and modeled quote use the same observed book snapshot;
                   # this is a paper estimate, not an actual or guaranteed fill.
-                  for arm,signals in [('control',controls),('challenger_v2',challengers)]:
+                  for arm,signals in [('control',controls),('challenger_v2',challengers),('adaptive_v3',[(selected_research,research_signal(selected_research,a,b))])]:
                       for name,long in signals:
                           action='LONG' if long and qty<=b['askSize'] else ('REJECTED_DEPTH' if long else 'CASH')
                           models.append({'model':name,'arm':arm,'action':action,'qty':qty if action=='LONG' else 0,'allocationEUR':alloc if action=='LONG' else 0})
@@ -204,6 +253,7 @@ jobs:
               return out
           with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex: entries=list(ex.map(entry,pairs))
           row={'schema':'HOSTED_PAPER_BATCH_V1','status':'FROZEN','mode':'PAPER_ONLY','runId':rid,'attempt':attempt,'hop':int(hop),'parent':parent or None,'horizonSeconds':horizon,'ledgerSha':ledger_sha,'frozenAt':now(),'feePerSide':fee,'slippagePerSide':slip,'realEUR':0,'officialEURUnchanged':True,'entries':entries,'limits':'Exploratory challengers only, no winner certification, no real fills, no additive PNL.'}
+          row['adaptiveResearch']={'protocol':research_protocol,'selected':selected_research,'horizonSeconds':horizon,'counts':counts,'syntheticChecksPassed':research_checks_passed,'selection':'LEAST_OBSERVED_WITHIN_HORIZON','noPromotion':True,'status':'FROZEN'}
           row['feeScenarios']=fee_scenarios
           row['challengerProtocol']={'id':'COST_DEPTH_V2_FIXED','syntheticChecksPassed':challenger_checks,'controlSlots':4,'challengerSlots':4,'gateFeeHypothetical':.0005,'extraBidMoveBuffer':.0005,'noPromotion':True}
           row['researchPlan']={'walletSlots':4,'challengerSlots':4,'walletLookbackHours':24,'winnerQualification':'Requires conservative flat-to-flat reconstruction, duration, funding completeness and out-of-sample replication; not certified.'}
@@ -326,7 +376,18 @@ jobs:
               a=[x for x in rows if x.get('arm')==arm]
               c=[x for x in a if x['status']=='MODELED_CLOSE']
               return {'opportunities':len(a),'closed':len(c),'cash':sum(x['status']=='CASH_CONTROL_ONLY' for x in a),'missed':sum(x['status']=='MISSED_TIMELY_EXIT' for x in a),'positive':sum(x['returnNet']>0 for x in c),'meanNet':sum(x['returnNet'] for x in c)/len(c) if c else None,'fees':[{'feePerSide':f,'n':len(v),'positive':sum(x>0 for x in v),'meanNet':sum(v)/len(v) if v else None} for f in fee_scenarios for v in [[y['returnNet'] for x in c for y in x.get('feeSensitivity',[]) if y['feePerSide']==f]]]}
-          row['summary']['arms']={arm:arm_summary(arm) for arm in ('control','challenger_v2')}
+          row['summary']['arms']={arm:arm_summary(arm) for arm in ('control','challenger_v2','adaptive_v3')}
+          new=[x for x in rows if x.get('arm')=='adaptive_v3']
+          counter=counts[str(horizon)][selected_research]
+          counter['observed']+=len(new)
+          counter['closed']+=sum(x['status']=='MODELED_CLOSE' for x in new)
+          counter['cash']+=sum(x['status']=='CASH_CONTROL_ONLY' for x in new)
+          counter['unscored']+=sum(x['status'] not in ('MODELED_CLOSE','CASH_CONTROL_ONLY') for x in new)
+          counter['positive']+=sum(x.get('returnNet',0)>0 for x in new if x['status']=='MODELED_CLOSE')
+          row['adaptiveResearch']['status']='SETTLED_EXPLORATORY'
+          row['adaptiveResearch']['nextSelectionForSameHorizon']=select_research(counts,horizon)
+          row['summary']['adaptiveResearchSlots']=1
+          print('CVP_RESEARCH_SETTLED',selected_research,'OBSERVED',len(new),'NEXT_SAME_HORIZON',row['adaptiveResearch']['nextSelectionForSameHorizon'])
           row['summary']['controlSlots']=4
           row['summary']['challengerProtocol']='COST_DEPTH_V2_FIXED'
           # Bounded deterministic controller, inspired by GLM worst-first QA.
@@ -391,6 +452,7 @@ jobs:
                   if not valid_state(s):fail('LEDGER_CHANGED')
                   s['poll']['hostedPaperBatch']={'runId':rid,'hop':int(hop),'evidence':p,'summary':row['summary'],'at':stamp(now()),'horizonSeconds':horizon}
                   s['poll']['adaptiveAudit']={'protocol':row['adaptiveAudit']['protocol'],'hop':int(hop),'evidence':p,'lastFocus':focus,'nextFocus':row['adaptiveAudit']['nextFocus'],'validPairsInWindow':row['adaptiveAudit']['validPairsInWindow'],'expectedPairsInWindow':row['adaptiveAudit']['expectedPairsInWindow'],'economicEtaSeconds':None}
+                  s['poll']['adaptiveResearch']={'protocol':research_protocol,'hop':int(hop),'evidence':p,'selected':selected_research,'horizonSeconds':horizon,'nextSelectionForSameHorizon':row['adaptiveResearch']['nextSelectionForSameHorizon'],'noPromotion':True}
                   s['poll']['lastHeartbeat']=stamp(now())
                   put(ledger,s,sha)
                   break
