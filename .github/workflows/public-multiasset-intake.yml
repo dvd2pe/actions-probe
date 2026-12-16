@@ -1,0 +1,53 @@
+name: CVP public multiasset data intake
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-multiasset-intake.yml']
+permissions:
+  contents: read
+jobs:
+  intake:
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        instrument: [eurusd, usdjpy, gbpusd, xauusd]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      INSTRUMENT: ${{ matrix.instrument }}
+    steps:
+      - name: Fetch recent completed forex or metal minute history
+        run: |
+          set -euo pipefail
+          FROM=$(date -u -d '8 days ago' +%F)
+          TO=$(date -u -d '1 day ago' +%F)
+          mkdir -p /tmp/duka
+          npm view dukascopy-node version
+          npx --yes dukascopy-node -i "$INSTRUMENT" -from "$FROM" -to "$TO" -t m1 -f csv -dir /tmp/duka --batch-size 3 --batch-pause 1500
+          python3 - <<'PY'
+          import csv,datetime,glob,json,os,statistics
+          files=glob.glob('/tmp/duka/**/*.csv',recursive=True);assert files, 'no CSV returned'
+          rows=[]
+          for file in files:
+              with open(file) as f:
+                  rd=csv.DictReader(f);assert rd.fieldnames
+                  for r in rd:
+                      d={k.strip().lower():v for k,v in r.items()}
+                      t=d.get('timestamp') or d.get('time') or d.get('date')
+                      assert t, 'missing timestamp'
+                      try:
+                          x=float(t);x=x/1000 if x>1e11 else x
+                      except ValueError:
+                          dt=datetime.datetime.fromisoformat(t.replace('Z','+00:00'))
+                          if dt.tzinfo is None:dt=dt.replace(tzinfo=datetime.timezone.utc)
+                          x=dt.timestamp()
+                      o,h,l,c=[float(d[k]) for k in ('open','high','low','close')]
+                      assert 0<l<=min(o,c)<=max(o,c)<=h
+                      rows.append((x,o,h,l,c))
+          rows.sort();assert len(rows)>=1000
+          assert all(b[0]>a[0] for a,b in zip(rows,rows[1:])), 'duplicate time'
+          gaps=[int(b[0]-a[0]) for a,b in zip(rows,rows[1:]) if b[0]-a[0]!=60]
+          assert all(g>=60 and g%60==0 for g in gaps)
+          print('MULTIASSET_INTAKE',json.dumps(dict(instrument=os.environ['INSTRUMENT'],rows=len(rows),first=rows[0][0],last=rows[-1][0],nonminute_intervals=len(gaps),largest_gap_seconds=max(gaps,default=0),status='INGESTION_ONLY',certified=0)),flush=True)
+          PY
