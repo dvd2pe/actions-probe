@@ -1,0 +1,67 @@
+name: Zenflow real multiagent local protocol QA
+on:
+  push:
+    branches: ['qa/italian-audio-cvp']
+    paths: ['.github/workflows/zenflow-multiagent-qa.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Build pinned public orchestrator
+        run: |
+          set -euo pipefail
+          git init "$RUNNER_TEMP/zenflow"
+          git -C "$RUNNER_TEMP/zenflow" remote add origin https://github.com/zendev-sh/zenflow.git
+          git -C "$RUNNER_TEMP/zenflow" fetch --depth 1 origin 3dcb3bc2d6dc7a31a47afe32a82673afb00769a3
+          git -C "$RUNNER_TEMP/zenflow" checkout --detach FETCH_HEAD
+          cd "$RUNNER_TEMP/zenflow"
+          go build -o "$RUNNER_TEMP/zenflow-bin" ./cmd/zenflow
+      - name: Exercise actual dependent agent execution with synthetic local endpoint
+        run: |
+          python3 - <<'PY'
+          import http.server, threading, json, os, subprocess, tempfile, time
+          from pathlib import Path
+          requests=[]
+          model="fixture-local"
+          class Handler(http.server.BaseHTTPRequestHandler):
+              def do_POST(self):
+                  if self.path!="/v1/chat/completions" or self.headers.get("Authorization"):
+                      self.send_error(403);return
+                  body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                  assert body["model"]==model and not body.get("stream")
+                  messages=json.dumps(body.get("messages",[]))
+                  if "REVIEW_MARKER_947" in messages:
+                      assert "REPAIR_MARKER_317" in messages and "PROPOSAL_731" in messages
+                      result="REVIEWED_852"
+                      stage="review"
+                  elif "REPAIR_MARKER_317" in messages:
+                      result="PROPOSAL_731"
+                      stage="repair"
+                  else:
+                      self.send_error(422);return
+                  requests.append(stage)
+                  data=json.dumps({"id":"fixture-"+stage,"created":1,"model":model,"object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":result},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15}}).encode()
+                  self.send_response(200);self.send_header("Content-Type","application/json");self.send_header("Content-Length",str(len(data)));self.end_headers();self.wfile.write(data)
+          server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Handler)
+          threading.Thread(target=server.serve_forever,daemon=True).start()
+          try:
+              with tempfile.TemporaryDirectory() as d:
+                  env={k:os.environ[k] for k in ("PATH","LANG") if k in os.environ}
+                  env.update(HOME=d,COMPAT_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1")
+                  exe=str(Path(os.environ["RUNNER_TEMP"])/"zenflow-bin")
+                  flow=Path(d)/"flow.yaml"
+                  flow.write_text("name: local-cvp-fixture\nversion: 1\nagents:\n  director:\n    description: Propose a repair\n    tools: []\n    maxTurns: 2\n  reviewer:\n    description: Review the previous repair\n    tools: []\n    maxTurns: 2\nsteps:\n  - id: propose\n    agent: director\n    instructions: REPAIR_MARKER_317 return proposal\n  - id: review\n    agent: reviewer\n    instructions: REVIEW_MARKER_947 review predecessor proposal\n    dependsOn: [propose]\noptions:\n  maxConcurrency: 1\n  maxRetries: 0\n  onStepFailure: abort\n")
+                  subprocess.run([exe,"validate",str(flow)],env=env,cwd=d,check=True,timeout=20)
+                  t=time.monotonic()
+                  result=subprocess.run([exe,"flow",str(flow),"--model","compat/"+model,"--quiet","--json","--strict","--no-mcp","--no-dotenv","--timeout","45s"],env=env,cwd=d,capture_output=True,text=True,timeout=60)
+                  print(result.stdout);print(result.stderr)
+                  assert result.returncode==0
+                  assert requests==["repair","review"],requests
+                  events=[json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+                  assert not any(e.get("error") for e in events),events
+                  print(json.dumps({"scope":"real_zenflow_dag_mock_model","requests":requests,"dependency_payload_verified":True,"model_inference_verified":False,"elapsed_seconds":round(time.monotonic()-t,3)}))
+          finally:server.shutdown()
+          PY
