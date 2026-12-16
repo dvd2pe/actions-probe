@@ -1,0 +1,176 @@
+name: Bounded public-market paper research
+on:
+  push:
+    branches: [public-feed-recursion-test]
+    paths: ['.github/workflows/public-paper-recursion.yml']
+  workflow_dispatch:
+    inputs:
+      hop:
+        description: Bounded research iteration
+        required: true
+        default: '1'
+        type: choice
+        options: ['1','2']
+      parent:
+        description: First run ID, required for hop two
+        required: false
+        type: string
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: bounded-public-paper-research
+  cancel-in-progress: false
+jobs:
+  research:
+    if: github.ref == 'refs/heads/public-feed-recursion-test'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    environment: private-ledger-bridge
+    env:
+      HOP: ${{ inputs.hop || '1' }}
+      PARENT: ${{ inputs.parent || '' }}
+    steps:
+      - name: Freeze and settle public market paper cohort with private evidence
+        id: paper
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          python3 - <<'PY'
+          import os, sys, json, re, time, math, base64, datetime, urllib.request, urllib.parse, urllib.error, email.utils, concurrent.futures
+          def fail(code):
+              print(code); sys.exit(1)
+          def now(): return int(time.time()*1000)
+          def stamp(t): return datetime.datetime.fromtimestamp(t/1000,datetime.timezone.utc).isoformat()
+          token=os.environ.get('BRIDGE_TOKEN','').strip()
+          try:
+              c=json.loads(os.environ['BRIDGE_CONFIG']); repo,ref,ledger=[c[k] for k in ('repo','ref','ledger')]
+              assert re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ref)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ledger) and not ledger.startswith('/') and '..' not in ledger.split('/')
+              assert ledger.endswith('/GVP_STATUS.json')
+              assert re.fullmatch(r'(github_pat_[A-Za-z0-9_]+|ghp_[A-Za-z0-9]+)',token)
+          except Exception: fail('CONFIG_INVALID')
+          def api(path,method='GET',body=None):
+              req=urllib.request.Request('https://api.github.com/repos/'+repo+path,data=None if body is None else json.dumps(body).encode(),method=method,headers={'Authorization':'Bearer '+token,'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28','User-Agent':'bounded-paper-research','Content-Type':'application/json'})
+              with urllib.request.urlopen(req,timeout=12) as res:return json.load(res)
+          def get(p):
+              raw=api('/contents/'+urllib.parse.quote(p,safe='/')+'?ref='+urllib.parse.quote(ref,safe=''))
+              return raw['sha'],json.loads(base64.b64decode(raw['content']))
+          def put(p,row,sha=None):
+              body={'message':'Record bounded prospective paper evidence [skip ci]','branch':ref,'content':base64.b64encode((json.dumps(row,indent=2)+'\n').encode()).decode()}
+              if sha:body['sha']=sha
+              api('/contents/'+urllib.parse.quote(p,safe='/'),'PUT',body)
+              actual,check=get(p)
+              if check!=row:raise ValueError('PRIVATE_REREAD_MISMATCH')
+              return actual
+          def valid_state(s):
+              return s.get('mode')=='PAPER_ONLY' and s.get('rules',{}).get('realEUR')==0 and len(s.get('gates',[]))==6
+          def stopped(s):
+              return s.get('overall') in ('STOP','DONE') or all(g.get('status')=='GREEN' for g in s['gates'])
+          hop=os.environ['HOP']; rid=os.environ['GITHUB_RUN_ID']; attempt=os.environ['GITHUB_RUN_ATTEMPT']; parent=os.environ['PARENT']
+          if hop not in ('1','2') or (hop=='2' and (not re.fullmatch(r'[0-9]+',parent) or parent==rid)):fail('HOP_INVALID')
+          horizon=15 if hop=='1' else 300
+          root=ledger.rsplit('/',1)[0]+'/evidence/recursive/'
+          p=root+'hosted-paper-'+rid+'-'+attempt+'.json'
+          try:
+              if api('').get('private') is not True:fail('PRIVATE_TARGET_REQUIRED')
+              ledger_sha,s=get(ledger)
+              if not valid_state(s):fail('PAPER_ONLY_REQUIRED')
+              if stopped(s):
+                  print('LEDGER_STOP');sys.exit(0)
+              if hop=='2':
+                  # Parent attempt is recorded explicitly in the private ledger after completion.
+                  prev=s.get('poll',{}).get('hostedPaperBatch',{})
+                  if prev.get('runId')!=parent or prev.get('hop')!=1:fail('PARENT_NOT_PERSISTED')
+                  _,proof=get(prev['evidence'])
+                  if proof.get('runId')!=parent or proof.get('status')!='SETTLED':fail('PARENT_EVIDENCE_INVALID')
+          except Exception:fail('PRIVATE_PREFLIGHT_FAILED')
+          print('PAPER_PREFLIGHT_OK')
+          def market(path,timeout=1.5):
+              started=now()
+              req=urllib.request.Request('https://api.exchange.coinbase.com'+path,headers={'Cache-Control':'no-cache','Accept':'application/json','User-Agent':'public-paper-research/1.0'})
+              with urllib.request.urlopen(req,timeout=timeout) as r:
+                  d=json.load(r); received=now(); date=email.utils.parsedate_to_datetime(r.headers['Date']).timestamp()*1000
+                  if received-started>1500 or abs(received-date)>3000 or int(r.headers.get('Age','0'))!=0:raise ValueError('STALE_HTTP')
+                  return d,started,received
+          def quote(pair,timeout=1.5):
+              x,start,end=market('/products/'+pair+'/book?level=1',timeout)
+              bid,bsize=map(float,x['bids'][0][:2]); ask,asize=map(float,x['asks'][0][:2])
+              bt=datetime.datetime.fromisoformat(x['time'].replace('Z','+00:00')).timestamp()*1000
+              seq=int(x['sequence'])
+              if not all(math.isfinite(z) for z in (bid,bsize,ask,asize,bt)) or not (0<bid<=ask and bsize>0 and asize>0 and seq>0 and abs(end-bt)<=1000):raise ValueError('BOOK_INVALID_OR_STALE')
+              return {'bid':bid,'ask':ask,'bidSize':bsize,'askSize':asize,'bookTime':bt,'seq':seq,'started':start,'received':end}
+          fee=.006; slip=.0005; alloc=10
+          def err(e):return 'HTTP_'+str(e.code) if isinstance(e,urllib.error.HTTPError) else type(e).__name__
+          def entry(pair):
+              try:
+                  cutoff=int(time.time()//60)*60
+                  args=urllib.parse.urlencode({'granularity':60,'start':stamp((cutoff-720)*1000),'end':stamp(cutoff*1000)})
+                  candles,_,_=market('/products/'+pair+'/candles?'+args)
+                  m={int(x[0]):x for x in candles if len(x)==6 and all(isinstance(z,(int,float)) and math.isfinite(z) for z in x) and x[0]<cutoff and x[0]%60==0 and 0<x[1]<=min(x[3],x[4]) and x[2]>=max(x[3],x[4]) and x[5]>=0}
+                  a=[m[cutoff-i*60] for i in range(11,0,-1)]
+                  momentum=a[10][4]/a[5][4]-1; v=sum(x[5] for x in a[6:]); pv=sum(x[5] for x in a[1:6])
+                  predicted=now(); b=quote(pair); qty=alloc/(b['ask']*(1+slip)*(1+fee))
+                  models=[]
+                  for name,long in [('momentum',momentum>0),('reversal',momentum<0),('volume_momentum',momentum>0 and v>pv)]:
+                      action='LONG' if long and qty<=b['askSize'] else ('REJECTED_DEPTH' if long else 'CASH')
+                      models.append({'model':name,'action':action,'qty':qty if action=='LONG' else 0,'allocationEUR':alloc if action=='LONG' else 0})
+                  return {'pair':pair,'ok':True,'predictedAt':predicted,'cutoff':cutoff,'candles':a,'momentum':momentum,'volume':v,'previousVolume':pv,'entry':b,'deadline':b['received']+horizon*1000,'models':models}
+              except Exception as e:return {'pair':pair,'ok':False,'error':err(e)}
+          pairs=['BTC-EUR','ETH-EUR','SOL-EUR']
+          with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex: entries=list(ex.map(entry,pairs))
+          row={'schema':'HOSTED_PAPER_BATCH_V1','status':'FROZEN','mode':'PAPER_ONLY','runId':rid,'attempt':attempt,'hop':int(hop),'parent':parent or None,'horizonSeconds':horizon,'ledgerSha':ledger_sha,'frozenAt':now(),'feePerSide':fee,'slippagePerSide':slip,'realEUR':0,'officialEURUnchanged':True,'entries':entries,'limits':'Exploratory challengers only, no winner certification, no real fills, no additive PNL.'}
+          try: frozen_sha=put(p,row)
+          except Exception:fail('FREEZE_PERSISTENCE_FAILED')
+          print('COHORT_FROZEN_PRIVATE')
+          valid=[x for x in entries if x['ok']]
+          def settle(x):
+              d=x['deadline']; book=None; errors=[]
+              while now()<d:time.sleep(min(.25,max(0,(d-now())/1000)))
+              if any(m['action']=='LONG' for m in x['models']):
+                  while now()<d+1500:
+                      try:
+                          b=quote(x['pair'],max(.001,min(1,(d+1500-now())/1000)))
+                          if b['started']<d or b['received']>d+1500 or b['seq']<=x['entry']['seq']:raise ValueError('UNTIMELY')
+                          book=b;break
+                      except Exception as e:errors.append(err(e))
+                      if now()<d+1500:time.sleep(.05)
+              outcomes=[]
+              for m in x['models']:
+                  o={'model':m['model'],'action':m['action']}
+                  if m['action']=='CASH':o.update(status='CASH_CONTROL_ONLY',pnlEUR=0)
+                  elif m['action']=='REJECTED_DEPTH':o.update(status='NO_ENTRY_DEPTH')
+                  elif not book:o.update(status='MISSED_TIMELY_EXIT')
+                  elif m['qty']>book['bidSize']:o.update(status='NO_EXIT_DEPTH')
+                  else:
+                      net=m['qty']*book['bid']*(1-slip)*(1-fee)-alloc
+                      o.update(status='MODELED_CLOSE',pnlEUR=net,returnNet=net/alloc)
+                  outcomes.append(o)
+              return {'pair':x['pair'],'deadline':d,'exit':book,'errors':errors,'outcomes':outcomes}
+          with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex: exits=list(ex.map(settle,valid))
+          rows=[o for x in exits for o in x['outcomes']]
+          closed=[x for x in rows if x['status']=='MODELED_CLOSE']
+          row.update(status='SETTLED',settledAt=now(),exits=exits,summary={'validPairs':len(valid),'closed':len(closed),'positive':sum(x['pnlEUR']>0 for x in closed),'missed':sum(x['status']=='MISSED_TIMELY_EXIT' for x in rows),'certified':0})
+          try:
+              put(p,row,frozen_sha)
+              sha,s=get(ledger)
+              if not valid_state(s):fail('LEDGER_CHANGED')
+              s['poll']['hostedPaperBatch']={'runId':rid,'hop':int(hop),'evidence':p,'summary':row['summary'],'at':stamp(now()),'horizonSeconds':horizon}
+              s['poll']['lastHeartbeat']=stamp(now())
+              put(ledger,s,sha)
+          except Exception:fail('SETTLEMENT_PERSISTENCE_FAILED')
+          print('PAPER_BATCH_SETTLED_PRIVATE')
+          print('VALID_PUBLIC_PAIRS',len(valid),'MODELED_CLOSES',len(closed))
+          if not stopped(s) and hop=='1':
+              with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('successor=yes\n')
+          if hop=='2':print('BOUNDED_RESEARCH_COMPLETE')
+          PY
+      - name: Dispatch bounded next batch
+        if: success() && steps.paper.outputs.successor == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run public-paper-recursion.yml --repo "$GITHUB_REPOSITORY" --ref public-feed-recursion-test -f hop=2 -f parent="$GITHUB_RUN_ID"
+          echo PAPER_SUCCESSOR_DISPATCHED
