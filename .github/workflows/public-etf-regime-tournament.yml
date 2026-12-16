@@ -1,0 +1,106 @@
+name: CVP public ETF regime tournament
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-etf-regime-tournament.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Run bounded multi-asset historical research
+        run: |
+          python3 - <<'PY'
+          import csv,datetime,hashlib,io,itertools,json,math,statistics,urllib.request
+          def log(tag,v):print(tag,json.dumps(v,allow_nan=False),flush=True)
+          url='https://raw.githubusercontent.com/manisahni/marketdata/05fee83dc091e75cd27d03bd813432298246c4a9/daily_adjclose.csv'
+          with urllib.request.urlopen(url,timeout=30) as r: raw=r.read(8*1024*1024+1)
+          assert len(raw)<8*1024*1024
+          records=list(csv.DictReader(io.StringIO(raw.decode('utf-8-sig'))))
+          assets=['SPY','QQQ','IWM','EFA','EEM','GLD','TLT','IEF','HYG','TIP','DBC','UUP']
+          dates=[];prices=[]
+          for r in records:
+              d=datetime.date.fromisoformat(r['Date'])
+              if not datetime.date(2009,1,1)<=d<=datetime.date(2025,12,31):continue
+              v=[float(r[k]) for k in assets]
+              assert all(math.isfinite(x) and x>0 for x in v)
+              dates.append(d);prices.append(v)
+          assert len(dates)>4200 and all(a<b for a,b in zip(dates,dates[1:]))
+          assert abs(float(next(r['^VIX'] for r in records if r['Date']=='2020-03-16'))-82.69)<.02
+          assert all(250<=sum(d.year==y for d in dates)<=253 for y in range(2010,2026))
+          cuts=[(datetime.date(2010,1,1),datetime.date(2018,12,31)),(datetime.date(2019,1,1),datetime.date(2022,12,31)),(datetime.date(2023,1,1),datetime.date(2025,12,31))]
+          spans=[(next(i for i,d in enumerate(dates) if d>=lo),max(i for i,d in enumerate(dates) if d<=hi)) for lo,hi in cuts]
+          log('ETF_HISTORY',{'source':url,'sha256':hashlib.sha256(raw).hexdigest(),'rows':len(dates),'assets':assets,'periods':[[str(lo),str(hi)] for lo,hi in cuts],'observations':len(dates)*len(assets)})
+          # All signals at close t-1; modeled entry at next close t, exit close t+h.
+          # Fixed non-overlap, separate blocks, no leverage, no real orders.
+          # Costs are hypothetical full round-trip costs, charged even on same-asset reentry.
+          looks=(5,20,60,120);holds=(1,5,20);costs=(.001,.0039,.01)
+          def choose(family,look,asset,gate,t):
+              k=t-1
+              if k-look<0:return None
+              momentum=[prices[k][i]/prices[k-look][i]-1 for i in range(len(assets))]
+              if gate and prices[k][0]<=statistics.mean(prices[j][0] for j in range(k-119,k+1)):return None
+              if family=='trend':return asset if momentum[asset]>0 else None
+              if family=='reversal':return asset if momentum[asset]<-.01 else None
+              if family=='relative':return max(range(len(assets)),key=lambda i:momentum[i]) if max(momentum)>0 else None
+              if family=='defensive':
+                  allowed=(5,6,7,9,11)
+                  i=max(allowed,key=lambda j:momentum[j])
+                  return i if momentum[i]>0 else None
+              if family=='risk_rotation':
+                  allowed=(0,1,2,3,4,8,10) if prices[k][0]>statistics.mean(prices[j][0] for j in range(k-119,k+1)) else (5,6,7,9,11)
+                  i=max(allowed,key=lambda j:momentum[j])
+                  return i if momentum[i]>0 else None
+              raise ValueError(family)
+          configs=[(f,k,i,g,h) for f,k,i,g,h in itertools.product(('trend','reversal'),looks,range(len(assets)),(False,True),holds)]
+          configs += [(f,k,None,g,h) for f,k,g,h in itertools.product(('relative','defensive','risk_rotation'),looks,(False,True),holds)]
+          def outcomes(cfg,span):
+              f,k,i,g,h=cfg;lo,hi=span;out=[]
+              for t in range(lo,hi-h+1,h):
+                  j=choose(f,k,i,g,t)
+                  if j is not None:out.append(prices[t+h][j]/prices[t][j]-1)
+              return out,((hi-lo)//h)
+          def metrics(returns,opps,cost):
+              eq=peak=1.;dd=gp=gl=0.;wins=0
+              for x in returns:
+                  r=x-cost
+                  if r>0:wins+=1;gp+=r
+                  else:gl-=r
+                  eq*=1+r;peak=max(peak,eq);dd=max(dd,1-eq/peak)
+              n=len(returns)
+              return {'trades':n,'opportunities':opps,'wins':wins,'winRate':wins/n if n else None,'net':eq-1,'drawdownAtExit':dd,'profitFactor':gp/gl if gl else None,'meanNet':(gp-gl)/n if n else None}
+          def qualified(m,minn):
+              return m['trades']>=minn and m['net']>0 and m['drawdownAtExit']<=.15 and m['profitFactor'] is not None and m['profitFactor']>=1.2
+          def strict(m,minn):return qualified(m,minn) and m['winRate']>=.75
+          def score(m):return math.log1p(m['net'])/max(.03,m['drawdownAtExit'])
+          training=[];strictcounts=[0]*3
+          for cfg in configs:
+              tr,opp=outcomes(cfg,spans[0])
+              ms=[metrics(tr,opp,c) for c in costs]
+              for i,m in enumerate(ms):strictcounts[i]+=strict(m,30)
+              if qualified(ms[1],30):training.append((cfg,ms[1]))
+          # Training-only shortlist: at most 3 per family and holding horizon.
+          shortlist=[]
+          for group in sorted(set((cfg[0],cfg[-1]) for cfg,_ in training)):
+              sub=[x for x in training if (x[0][0],x[0][-1])==group]
+              shortlist+=sorted(sub,key=lambda x:score(x[1]),reverse=True)[:3]
+          validation=[]
+          for cfg,tr in shortlist:
+              rr,opp=outcomes(cfg,spans[1]);va=metrics(rr,opp,costs[1])
+              if qualified(va,15):validation.append((cfg,tr,va))
+          # Freeze at most one per family/horizon using validation only.
+          frozen={}
+          for cfg,tr,va in validation:
+              key=(cfg[0],cfg[-1])
+              if key not in frozen or score(va)>score(frozen[key][2]):frozen[key]=(cfg,tr,va)
+          log('ETF_FREEZE',{'policies':len(configs),'costs':costs,'strictTraining75ByCost':strictcounts,'trainQualified':len(training),'shortlist':len(shortlist),'validationQualified':len(validation),'locked':len(frozen),'frozenConfigs':[list(v[0]) for v in frozen.values()]})
+          results=[]
+          for cfg,tr,va in frozen.values():
+              rr,opp=outcomes(cfg,spans[2]);te=[metrics(rr,opp,c) for c in costs]
+              row={'config':cfg,'train':tr,'validation':va,'testByCost':te,'strict75Historical':strict(te[1],15)}
+              results.append(row);log('ETF_RESULT',row)
+          lo,hi=spans[2]
+          log('ETF_SUMMARY',{'policies':len(configs),'trainQualified':len(training),'validationQualified':len(validation),'locked':len(results),'testPositiveStress':sum(x['testByCost'][1]['net']>0 for x in results),'testStrict75':sum(x['strict75Historical'] for x in results),'buyHoldSPY':prices[hi][0]/prices[lo][0]-1-costs[1],'realEUR':0,'certified':0})
+          PY
