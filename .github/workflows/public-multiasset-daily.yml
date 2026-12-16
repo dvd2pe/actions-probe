@@ -1,0 +1,86 @@
+name: CVP public multiasset daily tournament
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-multiasset-daily.yml']
+permissions:
+  contents: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate fixed daily ETF hypotheses
+        run: |
+          python3 - <<'PY'
+          import csv,io,urllib.request,hashlib,math,statistics,itertools,json,datetime
+          url='https://raw.githubusercontent.com/manisahni/marketdata/05fee83dc091e75cd27d03bd813432298246c4a9/daily_adjclose.csv'
+          with urllib.request.urlopen(url,timeout=30) as r: raw=r.read(8000001)
+          assert len(raw)<8000001
+          rows=list(csv.DictReader(io.StringIO(raw.decode('utf-8-sig'))))
+          assert len(rows)==5759 and rows[0]['Date']=='2004-01-02' and rows[-1]['Date']=='2026-11-20'
+          dates=[r['Date'] for r in rows]; assert dates==sorted(set(dates))
+          bydate={r['Date']:r for r in rows}
+          assert all(abs(float(bydate[d]['^VIX'])-v)<.01 for d,v in [('2020-03-16',82.69),('2018-02-05',37.32),('2008-11-20',80.86)])
+          assert '2011-09-05' not in bydate
+          assert round(float(bydate['2020-03-23']['SPY'])/float(bydate['2020-02-19']['SPY'])-1,3)==-.337
+          symbols='SPY IEF GLD TLT SHY QQQ IWM EFA EEM VNQ LQD HYG TIP DBC UUP XLE XLK XLF XLV XLP XLU XLI XLY XLB'.split()
+          keep=[r for r in rows if '2010-01-01'<=r['Date']<'2026-01-01']
+          dates=[r['Date'] for r in keep]; n=len(keep)
+          px={s:[float(r[s]) for r in keep] for s in symbols+['^VIX']}
+          assert all(math.isfinite(x) and x>0 for p in px.values() for x in p)
+          train=(0,next(i for i,d in enumerate(dates) if d>='2017-01-01'))
+          val=(train[1],next(i for i,d in enumerate(dates) if d>='2021-01-01'))
+          test=(val[1],n)
+          print('DATA',json.dumps({'sha256':hashlib.sha256(raw).hexdigest(),'rows':len(rows),'used':n,'symbols':symbols,'splits':[train,val,test]}))
+          # Close-known signal, execute at following session close. No same-close fills.
+          # Fixed costs are total round-trip fractions; no leverage/shorts; $100 research proxy.
+          costs=[.0004,.001,.0024,.0039]
+          def replay(p,signals,period,h,cost):
+              lo,hi=period;last=-1;eq=peak=1.;dd=0.;wins=0;returns=[]
+              for i in signals:
+                  e=i+1;j=e+h
+                  if e<lo or e<=last:continue
+                  if j>=hi:break
+                  r=p[j]/p[e]*(1-cost)-1
+                  returns.append(r);wins+=r>0;eq*=1+r;peak=max(peak,eq);dd=max(dd,1-eq/peak);last=j
+              k=len(returns)
+              return {'n':k,'win':wins/k if k else None,'net':eq-1,'dd':dd,'mean':statistics.mean(returns) if k else None}
+          def qualified(m,minn):
+              return m['n']>=minn and m['win']>=.75 and m['net']>0 and m['dd']<=.15
+          def eligible(m,minn):
+              return m['n']>=minn and m['net']>0 and m['mean']>0 and m['dd']<=.15
+          count=0;strict=0;relaxed=0;validation=0;selected={};byfamily={}
+          spy=px['SPY'];vix=px['^VIX']
+          for symbol in symbols:
+              p=px[symbol]
+              for family,k,threshold,h in itertools.product(('momentum','reversal','relative_strength','defensive_regime','volatility_recovery','month_end'),(5,20,60),(.0,.01,.03),(1,5,20)):
+                  sig=[]
+                  for i in range(60,n-1):
+                      mom=p[i]/p[i-k]-1; sm=spy[i]/spy[i-k]-1
+                      if family=='momentum': yes=mom>threshold
+                      elif family=='reversal': yes=mom<-threshold and p[i]>p[i-1]
+                      elif family=='relative_strength': yes=mom-sm>threshold and mom>0
+                      elif family=='defensive_regime': yes=mom>threshold and vix[i]<25 and sm>0
+                      elif family=='volatility_recovery': yes=mom<-threshold and vix[i]<vix[i-1] and vix[i]>25
+                      else: yes=dates[i][5:7]!=dates[i-1][5:7] and mom>threshold
+                      if yes:sig.append(i)
+                  count+=1
+                  tr=replay(p,sig,train,h,.0039)
+                  stats=byfamily.setdefault(family,{'tested':0,'strict_train':0,'relaxed_train':0,'relaxed_val':0})
+                  stats['tested']+=1
+                  if qualified(tr,40):strict+=1;stats['strict_train']+=1
+                  if not eligible(tr,40):continue
+                  relaxed+=1;stats['relaxed_train']+=1
+                  va=replay(p,sig,val,h,.0039)
+                  if not eligible(va,20):continue
+                  validation+=1;stats['relaxed_val']+=1
+                  # One candidate per family from validation net, not test.
+                  key=family
+                  if key not in selected or va['net']>selected[key][0]:
+                      selected[key]=(va['net'],symbol,k,threshold,h,sig,tr,va)
+          print('SUMMARY',json.dumps({'policies':count,'strict_train':strict,'exploratory_train':relaxed,'exploratory_validation':validation,'locked_selected':len(selected),'families':byfamily,'certified':0}))
+          for family,(_,symbol,k,threshold,h,sig,tr,va) in sorted(selected.items()):
+              result={'family':family,'symbol':symbol,'lookback':k,'threshold':threshold,'hold':h,'train':tr,'validation':va,'test_by_cost':{str(c):replay(px[symbol],sig,test,h,c) for c in costs},'strict_train_val':qualified(tr,40) and qualified(va,20),'certified':False}
+              print('LOCKED',json.dumps(result,allow_nan=False))
+          PY
