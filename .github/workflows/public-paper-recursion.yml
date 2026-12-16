@@ -104,7 +104,11 @@ jobs:
               return {'bid':bid,'ask':ask,'bidSize':bsize,'askSize':asize,'bookTime':bt,'seq':seq,'started':start,'received':end}
           fee=.006; slip=.0005; alloc=10
           fee_scenarios=[.0005,.0015,.006]
-          def err(e):return 'HTTP_'+str(e.code) if isinstance(e,urllib.error.HTTPError) else type(e).__name__
+          def err(e):
+              if isinstance(e,urllib.error.HTTPError):return 'HTTP_'+str(e.code)
+              safe={'STALE_HTTP','BOOK_INVALID_OR_STALE','UNTIMELY','CANDLE_GAP','ENTRY_CLOCK_SKEW'}
+              if isinstance(e,ValueError) and str(e) in safe:return str(e)
+              return type(e).__name__
           # Fixed exploratory challenger protocol, frozen before the next live cohort.
           # Low-fee screening is hypothetical; realized model outcomes still use the
           # existing 0.60% per-side base scenario, with separately reported sensitivity.
@@ -136,15 +140,19 @@ jobs:
               return 5
           challenger_checks=challenge_checks()
           print('CHALLENGER_V2_SYNTHETIC_CHECKS',challenger_checks)
-          def entry(pair):
+          def entry_once(pair):
+              stage='candles'
               try:
                   cutoff=int(time.time()//60)*60
                   args=urllib.parse.urlencode({'granularity':60,'start':stamp((cutoff-720)*1000),'end':stamp(cutoff*1000)})
                   candles,_,_=market('/products/'+pair+'/candles?'+args)
                   m={int(x[0]):x for x in candles if len(x)==6 and all(isinstance(z,(int,float)) and math.isfinite(z) for z in x) and x[0]<cutoff and x[0]%60==0 and 0<x[1]<=min(x[3],x[4]) and x[2]>=max(x[3],x[4]) and x[5]>=0}
+                  if any(cutoff-i*60 not in m for i in range(11,0,-1)):raise ValueError('CANDLE_GAP')
                   a=[m[cutoff-i*60] for i in range(11,0,-1)]
                   momentum=a[10][4]/a[5][4]-1; v=sum(x[5] for x in a[6:]); pv=sum(x[5] for x in a[1:6])
+                  stage='book'
                   predicted=now(); b=quote(pair); qty=alloc/(b['ask']*(1+slip)*(1+fee))
+                  stage='model'
                   models=[]
                   controls=[('momentum',momentum>0),('reversal',momentum<0),('volume_momentum',momentum>0 and v>pv),('cost_filtered_momentum',momentum>((1+fee)/(1-fee)*(1+slip)/(1-slip)*b['ask']/b['bid']-1))]
                   challengers,features=challenge(a,b)
@@ -155,7 +163,19 @@ jobs:
                           action='LONG' if long and qty<=b['askSize'] else ('REJECTED_DEPTH' if long else 'CASH')
                           models.append({'model':name,'arm':arm,'action':action,'qty':qty if action=='LONG' else 0,'allocationEUR':alloc if action=='LONG' else 0})
                   return {'pair':pair,'ok':True,'predictedAt':predicted,'cutoff':cutoff,'candles':a,'momentum':momentum,'volume':v,'previousVolume':pv,'entry':b,'deadline':b['received']+horizon*1000,'models':models,'challengerFeatures':features}
-              except Exception as e:return {'pair':pair,'ok':False,'error':err(e)}
+              except Exception as e:return {'pair':pair,'ok':False,'error':err(e),'stage':stage}
+          def entry(pair):
+              attempts=[]
+              for i in range(3):
+                  result=entry_once(pair)
+                  if result['ok']:
+                      result['entryFailures']=attempts
+                      return result
+                  attempts.append({'stage':result.get('stage'),'error':result['error']})
+                  if result.get('stage')=='model' or result['error'] not in ('STALE_HTTP','BOOK_INVALID_OR_STALE','CANDLE_GAP','HTTP_429','HTTP_502','HTTP_503','TimeoutError'):break
+                  if i<2:time.sleep(.4*(i+1) if result['error']!='HTTP_429' else 2*(i+1))
+              result['entryFailures']=attempts
+              return result
           pairs=['BTC-EUR','ETH-EUR','SOL-EUR']
           # Four fixed historical wallet candidates and four challenger families; no claims of independent trades.
           research_end=now()
