@@ -1,0 +1,166 @@
+name: CVP CPU sequence models matched tournament
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-sequence-neural.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        symbol: [BTCUSDT, ETHUSDT, SOLUSDT]
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    env:
+      SYMBOL: ${{ matrix.symbol }}
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install numerical engine
+        run: |
+          python -m pip install --only-binary=:all: numpy==2.2.6 numba==0.61.2 scikit-learn==1.6.1
+          python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
+      - name: Compare MLP LSTM TCN and Transformer on identical sequences
+        run: |
+          python - <<'PY'
+          import csv,datetime as dt,hashlib,io,itertools,json,os,time,urllib.request,zipfile
+          import numpy as np
+          from numba import njit
+          S=os.environ['SYMBOL']
+          def log(tag,v):print(tag,json.dumps(v,allow_nan=False),flush=True)
+          def fetch(url):
+              with urllib.request.urlopen(url,timeout=30) as r:return r.read(64*1024*1024+1)
+          def archive(period,stamp,start,days):
+              name=f'{S}-1m-{stamp}.zip'
+              url=f'https://data.binance.vision/data/spot/{period}/klines/{S}/1m/{name}'
+              raw=fetch(url);assert len(raw)<=64*1024*1024
+              digest=hashlib.sha256(raw).hexdigest();assert digest==fetch(url+'.CHECKSUM').decode().split()[0].lower()
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  assert len(z.namelist())==1
+                  with z.open(z.namelist()[0]) as f:
+                      rows=[(int(x[0])//1000 if int(x[0])>10**14 else int(x[0]),*map(float,x[1:6]),float(x[8]),float(x[9])) for x in csv.reader(io.TextIOWrapper(f)) if x and x[0].isdigit()]
+              a=np.asarray(rows,dtype=np.float64)
+              assert len(a)==days*1440
+              assert a[0,0]==int(dt.datetime.combine(start,dt.time(),tzinfo=dt.timezone.utc).timestamp()*1000)
+              assert np.all(np.diff(a[:,0])==60000)
+              return a,digest
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.metrics import brier_score_loss,log_loss
+          from concurrent.futures import ThreadPoolExecutor
+          # Complete 2025 through Nov 2026, plus fixed latest completed December days.
+          jobs=[]
+          for year in (2025,2026):
+              for month in range(1,13 if year==2025 else 12):
+                  d=dt.date(year,month,1); end=dt.date(year+(month==12),month%12+1,1)
+                  jobs.append(('monthly',f'{year}-{month:02d}',d,(end-d).days))
+          for day in range(1,16):
+              d=dt.date(2026,12,day);jobs.append(('daily',d.isoformat(),d,1))
+          def load(j):
+              a,sha=archive(*j);return a,(j[1],sha)
+          with ThreadPoolExecutor(max_workers=3) as pool:
+              result=list(pool.map(load,jobs))
+          digests=dict(x[1] for x in result)
+          a=np.concatenate([x[0] for x in result]);del result
+          ts=a[:,0].astype(np.int64)
+          o,h,l,c,v,trades,buy=[np.ascontiguousarray(a[:,i]) for i in range(1,8)]
+          assert np.all(np.isfinite(a)) and np.all(np.diff(ts)==60000) and np.all(l>0) and np.all(l<=np.minimum(o,c)) and np.all(h>=np.maximum(o,c))
+          assert np.all(v>=0) and np.all(buy>=0) and np.all(buy<=v+1e-8)
+          n=len(c)
+          def ixdate(y,m,d):return int(np.searchsorted(ts,int(dt.datetime(y,m,d,tzinfo=dt.timezone.utc).timestamp()*1000)))
+          nov=ixdate(2026,11,1);dec=ixdate(2026,12,1);locked=ixdate(2026,12,8)
+          log('HYBRID_DATA',{'symbol':S,'minutes':n,'firstUtc':dt.datetime.fromtimestamp(ts[0]/1000,dt.timezone.utc).isoformat(),'lastUtc':dt.datetime.fromtimestamp(ts[-1]/1000,dt.timezone.utc).isoformat(),'archiveHashes':digests,'nov':nov,'dec':dec,'locked':locked})
+          def roll(x,k):
+              z=np.concatenate(([0.],np.cumsum(x)));out=np.zeros(n);out[k-1:]=z[k:]-z[:-k];return out
+          ret=np.log(c/o)
+          cols=[]
+          for k in (3,5,15,30,60,240):
+              mom=np.zeros(n);mom[k:]=np.log(c[k:]/c[:-k])
+              total=roll(v,k);bv=roll(buy,k)
+              imb=np.divide(2*bv-total,total,out=np.zeros(n),where=total>0)
+              vol=np.sqrt(np.maximum(roll(ret*ret,k)/k,0))
+              cols.extend([mom,imb,vol,np.log1p(roll(trades,k)/k)])
+          hour=(ts//60000)%1440;phase=hour*2*np.pi/1440
+          cols.extend([np.sin(phase),np.cos(phase)])
+          X=np.column_stack(cols).astype(np.float32);del cols
+          assert np.all(np.isfinite(X))
+          import torch
+          from torch import nn
+          import time
+          torch.set_num_threads(1);torch.set_num_interop_threads(1)
+          torch.manual_seed(42)
+          torch.use_deterministic_algorithms(True)
+          primary=.001
+          @njit
+          def paper(idx,prob,threshold,hold,cost):
+              count=win=0;eq=peak=1.;dd=total=0.;last=-1
+              for k in range(len(idx)):
+                  i=idx[k];e=i+2;j=e+hold
+                  if prob[k]<threshold or e<=last:continue
+                  r=o[j]/o[e]*(1-cost)-1
+                  count+=1;win+=r>0;eq*=1+r;peak=max(peak,eq);dd=max(dd,1-eq/peak);total+=r;last=j
+              return count,win,eq-1,dd,total
+          def fmt(m):
+              k,w,net,dd,total=m
+              return {'n':int(k),'win':float(w/k) if k else None,'netPct':float(net*100),'closedTradeDdPct':float(dd*100),'meanBps':float(total/k*10000) if k else None}
+          class SequenceModel(nn.Module):
+              def __init__(self,kind):
+                  super().__init__();self.kind=kind
+                  if kind=='mlp':self.core=nn.Sequential(nn.Flatten(),nn.Linear(8*8,24),nn.GELU(),nn.Linear(24,1))
+                  elif kind=='lstm':
+                      self.core=nn.LSTM(8,16,batch_first=True);self.out=nn.Linear(16,1)
+                  elif kind=='tcn':
+                      self.convs=nn.ModuleList([nn.Conv1d(8,16,3,dilation=1),nn.Conv1d(16,16,3,dilation=2),nn.Conv1d(16,16,3,dilation=4)]);self.out=nn.Linear(16,1)
+                  elif kind=='transformer':
+                      self.embed=nn.Linear(8,16);self.pos=nn.Parameter(torch.zeros(1,8,16))
+                      self.core=nn.TransformerEncoder(nn.TransformerEncoderLayer(16,2,32,dropout=0.,batch_first=True),num_layers=1,enable_nested_tensor=False);self.out=nn.Linear(16,1)
+              def forward(self,x):
+                  if self.kind=='mlp':return self.core(x).squeeze(-1)
+                  if self.kind=='lstm':return self.out(self.core(x)[0][:,-1]).squeeze(-1)
+                  if self.kind=='tcn':
+                      z=x.transpose(1,2)
+                      for layer in self.convs:
+                          z=torch.nn.functional.gelu(layer(torch.nn.functional.pad(z,(2*layer.dilation[0],0))))
+                      return self.out(z[:,:,-1]).squeeze(-1)
+                  # The complete input sequence is observed before the decision.
+                  z=self.core(self.embed(x)+self.pos)
+                  return self.out(z[:,-1]).squeeze(-1)
+          for kind in ('mlp','lstm','tcn','transformer'):
+              m=SequenceModel(kind)
+              assert m(torch.zeros(3,8,8)).shape==(3,)
+          log('SEQUENCE_CHECKS',{'symbol':S,'passed':4,'device':'cpu'})
+          cols=[0,1,4,5,8,9,12,13];lags=np.arange(35,-1,-5)
+          for hold in (5,15,30):
+              def split(lo,hi,stride):return np.arange(max(lo,300),hi-hold-2,stride,dtype=np.int64)
+              tr=np.concatenate((split(300,nov,30),split(nov,dec,2)));va=split(dec,locked,1);te=split(locked,n,1)
+              scale=StandardScaler().fit(X[tr][:,cols])
+              def features(i):
+                  a=X[(i[:,None]-lags[None,:])][:,:,cols]
+                  return torch.from_numpy(scale.transform(a.reshape(-1,8)).reshape(-1,8,8).astype(np.float32))
+              def y(i):return (o[i+2+hold]/o[i+2]*(1-primary)-1>0).astype(np.float32)
+              a,v,t=features(tr),features(va),features(te);yt,yv,ye=y(tr),y(va),y(te);labels=torch.from_numpy(yt)
+              prior=float(yt.mean())
+              log('SEQUENCE_BASELINE',{'symbol':S,'hold':hold,'testBrier':float(np.mean((ye-prior)**2)),'trainN':len(tr)})
+              def predict(model,x):
+                  model.eval()
+                  with torch.no_grad():return torch.cat([torch.sigmoid(model(z)) for z in x.split(512)]).numpy()
+              for kind in ('mlp','lstm','tcn','transformer'):
+                  torch.manual_seed(42);model=SequenceModel(kind);opt=torch.optim.AdamW(model.parameters(),lr=.002,weight_decay=.01)
+                  start=time.perf_counter();model.train()
+                  for epoch in range(4):
+                      for ids in torch.randperm(len(a)).split(256):
+                          opt.zero_grad();loss=nn.functional.binary_cross_entropy_with_logits(model(a[ids]),labels[ids]);loss.backward();opt.step()
+                  vp=predict(model,v);tp=predict(model,t)
+                  qualified=[]
+                  for threshold in (.5,.55,.6,.65,.7,.75,.8):
+                      m=paper(va,vp,threshold,hold,primary)
+                      if m[0]>=15 and m[2]>0 and m[3]<=.10 and m[4]>0:qualified.append((m[4]/m[0],threshold,m))
+                  chosen=max(qualified,key=lambda x:(x[0],-x[1])) if qualified else None
+                  log('SEQUENCE_RESULT',{'symbol':S,'hold':hold,'family':kind,'parameters':sum(p.numel() for p in model.parameters()),'epochs':4,'seconds':time.perf_counter()-start,'testBrier':float(np.mean((ye-tp)**2)),'qualified':len(qualified),'threshold':chosen[1] if chosen else None,'validation':fmt(chosen[2]) if chosen else None,'diagnosticTest':{str(cost):fmt(paper(te,tp,chosen[1],hold,cost)) for cost in (.0004,.001,.0024,.0039)} if chosen else None,'certified':False})
+          log('SEQUENCE_DONE',{'symbol':S,'fits':12,'certified':0,'scope':'reused_historical_diagnostic'})
+          PY
