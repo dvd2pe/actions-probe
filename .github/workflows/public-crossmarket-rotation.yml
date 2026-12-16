@@ -1,0 +1,114 @@
+name: CVP public cross-market rotation and session audit
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-crossmarket-rotation.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Acquire daily series with bounded parallelism
+        run: |
+          set -euo pipefail
+          FROM=$(date -u -d '5 years ago' +%F)
+          TO=$(date -u -d '1 day ago' +%F)
+          mkdir -p /tmp/rotation
+          export FROM TO
+          printf '%s\n' usa500idxusd usatechidxusd deuidxeur jpnidxjpy xauusd brentcmdusd | xargs -P 2 -I '{}' bash -ec 'mkdir -p "/tmp/rotation/$1"; npx --yes dukascopy-node -i "$1" -from "$FROM" -to "$TO" -t d1 -f csv -dir "/tmp/rotation/$1" --batch-size 3 --batch-pause 1500' _ '{}'
+      - name: Audit calendar artifacts and evaluate cross-market relative strength
+        run: |
+          python3 - <<'PY'
+          import csv,datetime,glob,itertools,json,math,statistics
+          from datetime import timezone
+          def log(k,v):print(k,json.dumps(v,allow_nan=False),flush=True)
+          names=['usa500idxusd','usatechidxusd','deuidxeur','jpnidxjpy','xauusd','brentcmdusd']
+          data={}
+          for name in names:
+              d={};weekend=flat=zero=0
+              files=glob.glob('/tmp/rotation/'+name+'/**/*.csv',recursive=True);assert files,name
+              for file in files:
+                  with open(file) as f:
+                      for row in csv.DictReader(f):
+                          r={k.strip().lower():v for k,v in row.items()}
+                          t=r.get('timestamp') or r.get('time') or r.get('date')
+                          try:
+                              x=float(t);x=x/1000 if x>1e11 else x
+                              day=datetime.datetime.fromtimestamp(x,timezone.utc).date()
+                          except ValueError:day=datetime.date.fromisoformat(t[:10])
+                          o,h,l,c=[float(r[k]) for k in ('open','high','low','close')]
+                          assert 0<l<=min(o,c)<=max(o,c)<=h
+                          if day.weekday()>=5:weekend+=1;continue
+                          if h==l:flat+=1;continue
+                          vol=r.get('volume')
+                          if vol is not None and float(vol)<=0:zero+=1;continue
+                          assert day not in d
+                          d[day]=(o,c)
+              assert len(d)>=1000,(name,len(d))
+              data[name]=d
+              log('ROTATION_SESSION',dict(instrument=name,eligible_weekdays=len(d),weekend_removed=weekend,flat_removed=flat,zero_volume_removed=zero))
+          dates=sorted(set.intersection(*(set(d) for d in data.values())))
+          n=len(dates);assert n>=900,n
+          assert (dates[-1]-dates[0]).days>=1700
+          log('ROTATION_HISTORY',dict(common_dates=n,first=str(dates[0]),last=str(dates[-1]),instruments=len(names)))
+          # Common-date calendar is a research approximation, not an exchange calendar.
+          # Signal uses only closes at least two common dates before entry.
+          o=[[data[k][d][0] for d in dates] for k in names]
+          c=[[data[k][d][1] for d in dates] for k in names]
+          t=int(n*.55);u=int(n*.75)
+          feature={}
+          for k in (5,10,20,60,120):
+              for i in range(120,n):
+                  vals=[]
+                  for j in range(len(names)):
+                      r=c[j][i]/c[j][i-k]-1
+                      daily=[math.log(c[j][z]/c[j][z-1]) for z in range(i-k+1,i+1)]
+                      sd=max(statistics.pstdev(daily),.00001)
+                      vals.append((r,sd))
+                  feature[k,i]=vals
+          def ledger(lo,hi,k,kind,threshold,hold):
+              out=[];i=max(120,lo)
+              while i+2+hold<hi:
+                  f=feature[k,i]
+                  score=[r if kind=='momentum' else r/sd if kind=='risk_adjusted' else -r for r,sd in f]
+                  j=max(range(len(names)),key=lambda j:score[j])
+                  # A positive absolute return filter or positive contrarian score.
+                  if score[j]<threshold:i+=1;continue
+                  a=i+2;b=a+hold
+                  out.append((dates[a],dates[b],o[j][b]/o[j][a]-1,names[j]));i=b
+              return out
+          def metric(rs,cost):
+              x=[r[2]-cost for r in rs];n=len(x);g=sum(a for a in x if a>0);l=-sum(a for a in x if a<0)
+              eq=peak=1.;dd=0
+              for a in x:eq*=1+a;peak=max(peak,eq);dd=max(dd,1-eq/peak)
+              return dict(n=n,win=sum(a>0 for a in x)/n if n else None,net_pct=(eq-1)*100,pf=g/l if l else None,dd_pct=dd*100)
+          def good(m,minn):
+              return m['n']>=minn and m['win']>=.75 and m['net_pct']>0 and (m['pf'] is None or m['pf']>=1.2) and m['dd_pct']<=10
+          tried=0;trainpass=0;selected=[]
+          for k,kind,hold,level in itertools.product((5,10,20,60,120),('momentum','risk_adjusted','contrarian'),(1,3,5,10,20),(0,1,2,3)):
+              threshold=(0.,.005,.01,.02)[level] if kind!='risk_adjusted' else (0.,.5,1.,2.)[level]
+              p=(k,kind,threshold,hold);tried+=1
+              tr=metric(ledger(0,t,*p),.0039)
+              if not good(tr,30):continue
+              trainpass+=1
+              va=metric(ledger(t,u,*p),.0039)
+              if good(va,10):selected.append((va['net_pct'],p,tr,va))
+          frozen={}
+          for x in selected:
+              key=(x[1][1],x[1][-1])
+              if key not in frozen or x[0]>frozen[key][0]:frozen[key]=x
+          results=[]
+          for _,p,tr,va in frozen.values():
+              rr=ledger(u,n,*p);m=metric(rr,.0024);stress=metric(rr,.0039)
+              roll={}
+              for d,minn in [(7,3),(30,5),(90,10),(180,20),(365,30)]:
+                  span=datetime.timedelta(days=d);stop=dates[u]+span;total=covered=passed=0
+                  while stop<=dates[-1]:
+                      a=metric([r for r in rr if r[0]>=stop-span and r[1]<=stop],.0024)
+                      total+=1;covered+=a['n']>=minn;passed+=good(a,minn);stop+=datetime.timedelta(days=1)
+                  roll[str(d)]=dict(total=total,covered=covered,passed=passed,status='INSUFFICIENT_HISTORY' if not total else 'PASS' if passed==total else 'NOT_CERTIFIED')
+              result=dict(policy=p,train=tr,validation=va,test=m,stress=stress,rolling=roll);results.append(result);log('ROTATION_RESULT',result)
+          log('ROTATION_SUMMARY',dict(policies=tried,training_pass=trainpass,validation_pass=len(selected),locked_test=len(results),positive_75_min30=sum(good(r['test'],30) and good(r['stress'],30) for r in results),certified=0))
+          PY
