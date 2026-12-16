@@ -65,8 +65,17 @@ jobs:
               body={'message':'Record bounded private bridge smoke evidence [skip ci]','branch':ref,'content':base64.b64encode((json.dumps(row,indent=2)+'\n').encode()).decode()}
               if sha: body['sha']=sha
               return api('/contents/'+urllib.parse.quote(path,safe='/'),'PUT',body)
-          stage='REPO_METADATA'
+          stage='TOKEN_IDENTITY'
           try:
+              identity_req=urllib.request.Request('https://api.github.com/user',headers={'Authorization':'Bearer '+token,'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28','User-Agent':'private-ledger-bridge-smoke'})
+              with urllib.request.urlopen(identity_req,timeout=12) as res: identity=json.load(res)
+              login=identity.get('login','')
+              if not login: fail('BRIDGE_TOKEN_IDENTITY_UNAVAILABLE')
+              print('BRIDGE_TOKEN_AUTHENTICATED')
+              if login.casefold()==repo.split('/')[0].casefold(): print('BRIDGE_TOKEN_TARGET_OWNER_MATCH')
+              elif login.casefold()==os.environ['GITHUB_REPOSITORY_OWNER'].casefold(): print('BRIDGE_TOKEN_IS_WORKER_OWNER_NOT_TARGET_OWNER')
+              else: print('BRIDGE_TOKEN_OTHER_OWNER')
+              stage='REPO_METADATA'
               metadata=api('')
               if metadata.get('private') is not True: fail('BRIDGE_TARGET_NOT_PRIVATE')
               print('BRIDGE_PRIVATE_REPO_OK')
