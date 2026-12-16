@@ -1,0 +1,135 @@
+name: CVP public historical recent hybrid intraday
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-hybrid-intraday.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        symbol: [BTCUSDT, ETHUSDT, SOLUSDT]
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      SYMBOL: ${{ matrix.symbol }}
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install numerical engine
+        run: |
+          python -m pip install --only-binary=:all: numpy==2.2.6 numba==0.61.2 scikit-learn==1.6.1
+      - name: Compare historical recent and hybrid forecasts
+        run: |
+          python - <<'PY'
+          import csv,datetime as dt,hashlib,io,itertools,json,os,time,urllib.request,zipfile
+          import numpy as np
+          from numba import njit
+          S=os.environ['SYMBOL']
+          def log(tag,v):print(tag,json.dumps(v,allow_nan=False),flush=True)
+          def fetch(url):
+              with urllib.request.urlopen(url,timeout=30) as r:return r.read(64*1024*1024+1)
+          def archive(period,stamp,start,days):
+              name=f'{S}-1m-{stamp}.zip'
+              url=f'https://data.binance.vision/data/spot/{period}/klines/{S}/1m/{name}'
+              raw=fetch(url);assert len(raw)<=64*1024*1024
+              digest=hashlib.sha256(raw).hexdigest();assert digest==fetch(url+'.CHECKSUM').decode().split()[0].lower()
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  assert len(z.namelist())==1
+                  with z.open(z.namelist()[0]) as f:
+                      rows=[(int(x[0])//1000 if int(x[0])>10**14 else int(x[0]),*map(float,x[1:6]),float(x[8]),float(x[9])) for x in csv.reader(io.TextIOWrapper(f)) if x and x[0].isdigit()]
+              a=np.asarray(rows,dtype=np.float64)
+              assert len(a)==days*1440
+              assert a[0,0]==int(dt.datetime.combine(start,dt.time(),tzinfo=dt.timezone.utc).timestamp()*1000)
+              assert np.all(np.diff(a[:,0])==60000)
+              return a,digest
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.metrics import brier_score_loss,log_loss
+          from concurrent.futures import ThreadPoolExecutor
+          # Complete 2025 through Nov 2026, plus fixed latest completed December days.
+          jobs=[]
+          for year in (2025,2026):
+              for month in range(1,13 if year==2025 else 12):
+                  d=dt.date(year,month,1); end=dt.date(year+(month==12),month%12+1,1)
+                  jobs.append(('monthly',f'{year}-{month:02d}',d,(end-d).days))
+          for day in range(1,16):
+              d=dt.date(2026,12,day);jobs.append(('daily',d.isoformat(),d,1))
+          def load(j):
+              a,sha=archive(*j);return a,(j[1],sha)
+          with ThreadPoolExecutor(max_workers=3) as pool:
+              result=list(pool.map(load,jobs))
+          digests=dict(x[1] for x in result)
+          a=np.concatenate([x[0] for x in result]);del result
+          ts=a[:,0].astype(np.int64)
+          o,h,l,c,v,trades,buy=[np.ascontiguousarray(a[:,i]) for i in range(1,8)]
+          assert np.all(np.isfinite(a)) and np.all(np.diff(ts)==60000) and np.all(l>0) and np.all(l<=np.minimum(o,c)) and np.all(h>=np.maximum(o,c))
+          assert np.all(v>=0) and np.all(buy>=0) and np.all(buy<=v+1e-8)
+          n=len(c)
+          def ixdate(y,m,d):return int(np.searchsorted(ts,int(dt.datetime(y,m,d,tzinfo=dt.timezone.utc).timestamp()*1000)))
+          nov=ixdate(2026,11,1);dec=ixdate(2026,12,1);locked=ixdate(2026,12,8)
+          log('HYBRID_DATA',{'symbol':S,'minutes':n,'firstUtc':dt.datetime.fromtimestamp(ts[0]/1000,dt.timezone.utc).isoformat(),'lastUtc':dt.datetime.fromtimestamp(ts[-1]/1000,dt.timezone.utc).isoformat(),'archiveHashes':digests,'nov':nov,'dec':dec,'locked':locked})
+          def roll(x,k):
+              z=np.concatenate(([0.],np.cumsum(x)));out=np.zeros(n);out[k-1:]=z[k:]-z[:-k];return out
+          ret=np.log(c/o)
+          cols=[]
+          for k in (3,5,15,30,60,240):
+              mom=np.zeros(n);mom[k:]=np.log(c[k:]/c[:-k])
+              total=roll(v,k);bv=roll(buy,k)
+              imb=np.divide(2*bv-total,total,out=np.zeros(n),where=total>0)
+              vol=np.sqrt(np.maximum(roll(ret*ret,k)/k,0))
+              cols.extend([mom,imb,vol,np.log1p(roll(trades,k)/k)])
+          hour=(ts//60000)%1440;phase=hour*2*np.pi/1440
+          cols.extend([np.sin(phase),np.cos(phase)])
+          X=np.column_stack(cols).astype(np.float32);del cols
+          assert np.all(np.isfinite(X))
+          costs=(.0004,.001,.0024,.0039);primary=.001
+          @njit
+          def paper(idx,prob,threshold,hold,cost):
+              count=win=0;eq=peak=1.;dd=total=0.;last=-1
+              for k in range(len(idx)):
+                  i=idx[k];e=i+2;j=e+hold
+                  if prob[k]<threshold or e<=last:continue
+                  r=o[j]/o[e]*(1-cost)-1
+                  count+=1;win+=r>0;eq*=1+r;peak=max(peak,eq);dd=max(dd,1-eq/peak);total+=r;last=j
+              return count,win,eq-1,dd,total
+          def fmt(m):
+              k,w,net,dd,total=m
+              return {'n':int(k),'win':float(w/k) if k else None,'netPct':float(net*100),'closedTradeDdPct':float(dd*100),'meanBps':float(total/k*10000) if k else None}
+          # Fixed chronological partitions; no test-based threshold selection.
+          for hold in (1,5,15,30,60,120,240):
+              def split(lo,hi,stride=1):return np.arange(max(lo,240),hi-hold-2,stride,dtype=np.int64)
+              old=split(240,nov,5);recent=split(nov,dec,5)
+              val=split(dec,locked);test=split(locked,n)
+              def y(idx):return (o[idx+2+hold]/o[idx+2]*(1-primary)-1>0).astype(np.int8)
+              yv,yt=y(val),y(test)
+              if len(np.unique(yv))<2 or len(np.unique(yt))<2:raise ValueError('DEGENERATE_LABELS')
+              prior=float(y(recent).mean())
+              log('HYBRID_BASELINE',{'symbol':S,'hold':hold,'recentRate':prior,'validationBrier':float(np.mean((yv-prior)**2)),'testBrier':float(np.mean((yt-prior)**2))})
+              for arm in ('historical','recent','hybrid'):
+                  if arm=='historical': idx=old;w=None
+                  elif arm=='recent':idx=recent;w=None
+                  else:
+                      idx=np.concatenate((old,recent))
+                      # Equal total weight old and recent, fixed before outcome.
+                      w=np.concatenate((np.full(len(old),len(idx)/(2*len(old))),np.full(len(recent),len(idx)/(2*len(recent)))))
+                  yi=y(idx)
+                  if len(np.unique(yi))<2:
+                      log('HYBRID_SKIPPED',{'symbol':S,'hold':hold,'arm':arm,'reason':'single class'});continue
+                  scaler=StandardScaler().fit(X[idx],sample_weight=w)
+                  model=LogisticRegression(C=.1,max_iter=150,solver='lbfgs',random_state=0).fit(scaler.transform(X[idx]),yi,sample_weight=w)
+                  pv=model.predict_proba(scaler.transform(X[val]))[:,1]
+                  pt=model.predict_proba(scaler.transform(X[test]))[:,1]
+                  candidates=[]
+                  for threshold in (.50,.55,.60,.65,.70,.75,.80):
+                      m=paper(val,pv,threshold,hold,primary)
+                      if m[0]>=10 and m[2]>0 and m[3]<=.10 and m[4]>0:candidates.append((m[4]/m[0],threshold,m))
+                  chosen=max(candidates,key=lambda x:(x[0],-x[1])) if candidates else None
+                  log('HYBRID_RESULT',{'symbol':S,'hold':hold,'arm':arm,'trainN':len(idx),'validationBrier':float(brier_score_loss(yv,pv)),'testBrier':float(brier_score_loss(yt,pt)),'validationLogLoss':float(log_loss(yv,pv)),'testLogLoss':float(log_loss(yt,pt)),'validationQualified':len(candidates),'selectedThreshold':chosen[1] if chosen else None,'validation':fmt(chosen[2]) if chosen else None,'testByCost':{str(cost):fmt(paper(test,pt,chosen[1],hold,cost)) for cost in costs} if chosen else None,'certified':False})
+          log('HYBRID_DONE',{'symbol':S,'plannedFits':21,'certified':0})
+          PY
