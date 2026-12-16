@@ -1,0 +1,117 @@
+name: CVP public second-scale order flow
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-second-orderflow.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        symbol: [BTCUSDT, ETHUSDT]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SYMBOL: ${{ matrix.symbol }}
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install compiled numerical engine
+        run: python -m pip install --only-binary=:all: numpy==2.2.6 numba==0.61.2
+      - name: Test trade-flow signals on second-resolution public spot archives
+        run: |
+          python - <<'PY'
+          import csv,datetime,hashlib,io,itertools,json,os,time,urllib.request,zipfile
+          import numpy as np
+          from numba import njit
+          S=os.environ['SYMBOL']
+          def log(tag,v):print(tag,json.dumps(v,allow_nan=False),flush=True)
+          def fetch(url):
+              with urllib.request.urlopen(url,timeout=45) as r:return r.read(64*1024*1024+1)
+          now=datetime.datetime.now(datetime.timezone.utc).date()
+          chunks=[]
+          for days in range(15,1,-1):
+              date=now-datetime.timedelta(days=days)
+              fn=f'{S}-1s-{date.isoformat()}.zip'
+              url=f'https://data.binance.vision/data/spot/daily/klines/{S}/1s/{fn}'
+              raw=fetch(url);assert len(raw)<=64*1024*1024
+              assert hashlib.sha256(raw).hexdigest()==fetch(url+'.CHECKSUM').decode().split()[0].lower()
+              rows=[]
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  assert len(z.namelist())==1
+                  with z.open(z.namelist()[0]) as f:
+                      for x in csv.reader(io.TextIOWrapper(f)):
+                          if not x or not x[0].isdigit():continue
+                          t=int(x[0]);t=t//1000 if t>10**14 else t
+                          rows.append((t,*map(float,x[1:6]),float(x[8]),float(x[9])))
+              a=np.asarray(rows,dtype=np.float64);assert len(a)==86400
+              assert a[0,0]==int(datetime.datetime.combine(date,datetime.time(),tzinfo=datetime.timezone.utc).timestamp()*1000)
+              assert np.all(np.diff(a[:,0])==1000)
+              chunks.append(a)
+          a=np.concatenate(chunks);del chunks
+          ts=a[:,0].astype(np.int64);o,h,l,c,v,trades,buy=[np.ascontiguousarray(a[:,i]) for i in range(1,8)]
+          assert np.all(np.diff(ts)==1000) and np.all(l>0) and np.all(l<=np.minimum(o,c)) and np.all(h>=np.maximum(o,c))
+          assert np.all(v>=0) and np.all(trades>=0) and np.all(buy>=0) and np.all(buy<=v+1e-8)
+          n=len(c);t=7*86400;u=10*86400
+          log('SECOND_HISTORY',dict(symbol=S,seconds=n,days=n/86400,trade_count=int(trades.sum()),zero_volume_seconds=int((v==0).sum())))
+          def rolling(x,k):
+              z=np.concatenate(([0.],np.cumsum(x)));out=np.zeros(n);out[k-1:]=z[k:]-z[:-k];return out
+          # Each observation closes before decision; enter at open two seconds later.
+          # Taker buy volume from historical trades, not order book or actual fill.
+          signals={}
+          for k in (5,15,30,60):
+              total=rolling(v,k);bv=rolling(buy,k);nt=rolling(trades,k)
+              imb=np.divide(2*bv-total,total,out=np.zeros(n),where=total>0)
+              ret=np.zeros(n);ret[k:]=c[k:]/c[:-k]-1
+              for threshold,mintrades,family in itertools.product((.3,.5,.7,.9),(5,20,50),range(3)):
+                  m=imb>=threshold if family==0 else (imb>=threshold)&(ret>0) if family==1 else (imb<=-threshold)&(ret<0)&(c>o)
+                  m &= nt>=mintrades;m[:60]=False
+                  signals[(k,threshold,mintrades,family)]=np.flatnonzero(m)
+          @njit
+          def replay(ix,lo,hi,hold,cost):
+              count=win=0;eq=peak=1.;dd=gp=gl=0.;last=-1
+              for i in ix:
+                  e=i+2;j=e+hold
+                  if e<lo or e<=last:continue
+                  if j>=hi:break
+                  r=o[j]/o[e]-1-cost;count+=1
+                  if r>0:win+=1;gp+=r
+                  else:gl-=r
+                  eq*=1+r;peak=max(peak,eq);dd=max(dd,1-eq/peak);last=j
+              return count,win,eq-1,dd,gp,gl
+          def fmt(m):
+              count,win,net,dd,gp,gl=m
+              return dict(n=int(count),win=float(win/count) if count else None,net_pct=float(net*100),dd_pct=float(dd*100),pf=float(gp/gl) if gl else None)
+          def good(m,minn):
+              return m[0]>=minn and m[1]/m[0]>=.75 and m[2]>0 and m[3]<=.10 and (m[5]==0 or m[4]/m[5]>=1.2)
+          for hold in (5,15,30,60,240):
+              r=o[hold+2:t:hold+2]/o[2:t-hold:hold+2]-1 if False else o[np.arange(60,t-hold-2,hold+2)+2+hold]/o[np.arange(60,t-hold-2,hold+2)+2]-1
+              log('SECOND_FRICTION',dict(symbol=S,hold=hold,n=len(r),fraction_above={str(bp):float(np.mean(r>bp/10000)) for bp in (4,10,24,39)}))
+          # Cost sensitivity separate from certification. Select strict stress policies only.
+          results=[];tested=0;trainpass=0;validated=[];sensitivity={str(bp):0 for bp in (4,10,24,39)}
+          start=time.perf_counter()
+          for key,ix in signals.items():
+              for hold in (5,15,30,60,240):
+                  tested+=1
+                  for bp in (4,10,24,39):
+                      m=replay(ix,60,t,hold,bp/10000)
+                      if good(m,100):sensitivity[str(bp)]+=1
+                  tr=replay(ix,60,t,hold,.0039)
+                  if not good(tr,100):continue
+                  trainpass+=1
+                  va=replay(ix,t,u,hold,.0039)
+                  if good(va,30):validated.append((float(va[2]),key,hold,fmt(tr),fmt(va)))
+          frozen={}
+          for x in validated:
+              key=(x[1][-1],x[2])
+              if key not in frozen or x[0]>frozen[key][0]:frozen[key]=x
+          for _,key,hold,tr,va in frozen.values():
+              ix=signals[key];r=dict(policy=key,hold=hold,train=tr,validation=va,test=fmt(replay(ix,u,n,hold,.0024)),stress=fmt(replay(ix,u,n,hold,.0039)))
+              results.append(r);log('SECOND_RESULT',r)
+          log('SECOND_SUMMARY',dict(symbol=S,policies=tested,training_qualified_by_cost=sensitivity,stress_training_pass=trainpass,validation_pass=len(validated),locked_test=len(results),seconds=time.perf_counter()-start,certified=0))
+          PY
