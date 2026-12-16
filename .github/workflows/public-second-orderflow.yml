@@ -22,7 +22,8 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install compiled numerical engine
-        run: python -m pip install --only-binary=:all: numpy==2.2.6 numba==0.61.2
+        run: |
+          python -m pip install --only-binary=:all: numpy==2.2.6 numba==0.61.2
       - name: Test trade-flow signals on second-resolution public spot archives
         run: |
           python - <<'PY'
@@ -90,7 +91,8 @@ jobs:
           def good(m,minn):
               return m[0]>=minn and m[1]/m[0]>=.75 and m[2]>0 and m[3]<=.10 and (m[5]==0 or m[4]/m[5]>=1.2)
           for hold in (5,15,30,60,240):
-              r=o[hold+2:t:hold+2]/o[2:t-hold:hold+2]-1 if False else o[np.arange(60,t-hold-2,hold+2)+2+hold]/o[np.arange(60,t-hold-2,hold+2)+2]-1
+              ix=np.arange(60,t-hold-2,hold+2)
+              r=o[ix+2+hold]/o[ix+2]-1
               log('SECOND_FRICTION',dict(symbol=S,hold=hold,n=len(r),fraction_above={str(bp):float(np.mean(r>bp/10000)) for bp in (4,10,24,39)}))
           # Cost sensitivity separate from certification. Select strict stress policies only.
           results=[];tested=0;trainpass=0;validated=[];sensitivity={str(bp):0 for bp in (4,10,24,39)}
