@@ -18,6 +18,8 @@ jobs:
           sudo chmod a+rw /dev/kvm
           echo KVM_PRESENT
       - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
       - name: Install public Android SDK and boot disposable emulator
         run: |
           set -euo pipefail
