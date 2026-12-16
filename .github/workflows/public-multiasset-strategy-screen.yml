@@ -1,0 +1,107 @@
+name: CVP public multiasset strategy screening
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-multiasset-strategy-screen.yml']
+permissions:
+  contents: read
+concurrency:
+  group: public-multiasset-strategy-screen
+  cancel-in-progress: false
+jobs:
+  screen:
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        instrument: [eurusd, usdjpy, gbpusd, xauusd]
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      INSTRUMENT: ${{ matrix.instrument }}
+    steps:
+      - name: Fetch 35 days of minute observations
+        run: |
+          set -euo pipefail
+          FROM=$(date -u -d '36 days ago' +%F)
+          TO=$(date -u -d '1 day ago' +%F)
+          mkdir -p /tmp/duka
+          npx --yes dukascopy-node -i "$INSTRUMENT" -from "$FROM" -to "$TO" -t m1 -f csv -dir /tmp/duka --batch-size 3 --batch-pause 1500
+      - name: Screen fixed intraday policies with explicit friction scenarios
+        run: |
+          python3 - <<'PY'
+          import bisect,csv,datetime,glob,itertools,json,math,os,statistics,time
+          S=os.environ['INSTRUMENT']
+          def log(k,v):print(k,json.dumps(v),flush=True)
+          rows=[]
+          for file in glob.glob('/tmp/duka/**/*.csv',recursive=True):
+              with open(file) as f:
+                  for r in csv.DictReader(f):
+                      d={k.strip().lower():v for k,v in r.items()}
+                      t=d.get('timestamp') or d.get('time') or d.get('date')
+                      try:
+                          x=float(t);x=x/1000 if x>1e11 else x
+                      except ValueError:
+                          dt=datetime.datetime.fromisoformat(t.replace('Z','+00:00'))
+                          if dt.tzinfo is None:dt=dt.replace(tzinfo=datetime.timezone.utc)
+                          x=dt.timestamp()
+                      o,h,l,c=[float(d[k]) for k in ('open','high','low','close')]
+                      assert 0<l<=min(o,c)<=max(o,c)<=h
+                      rows.append((int(x),o,h,l,c))
+          rows.sort();assert len(rows)>=20000
+          ts,o,h,l,c=map(list,zip(*rows));n=len(c);assert all(b>a for a,b in zip(ts,ts[1:]))
+          # Exclude all intervals crossing missing minute bars, including scheduled closures.
+          segment=[0]*n
+          for i in range(1,n):segment[i]=segment[i-1]+int(ts[i]-ts[i-1]!=60)
+          log('FX_HISTORY',dict(instrument=S,candles=n,days=(ts[-1]-ts[0])/86400,gaps=segment[-1]))
+          t=int(n*.40);u=int(n*.60)
+          costs=(.0004,.001,.0024)
+          signals={}
+          for look,slow,threshold,family in itertools.product((1,5,15),(30,60),(.0003,.0006,.0012),('trend','reversion','aligned')):
+              key=(look,slow,threshold,family);sig=[]
+              for i in range(max(look,slow),n-2):
+                  if segment[i]!=segment[i-slow] or segment[i]!=segment[i-look]:continue
+                  f=c[i]/c[i-look]-1;s=c[i]/c[i-slow]-1
+                  if abs(f)<threshold:continue
+                  d=1 if f>0 else -1
+                  if family=='reversion':d=-d
+                  if family=='aligned' and f*s<=0:continue
+                  sig.append((i,d))
+              signals[key]=sig
+          def replay(sig,lo,hi,hold):
+              out=[];last=lo-1
+              for i,d in sig:
+                  a=i+2;b=a+hold
+                  if a<lo or a<=last:continue
+                  if b>=hi:break
+                  if segment[i]!=segment[b]:continue
+                  out.append((ts[a],ts[b],d*(o[b]/o[a]-1)));last=b
+              return out
+          def metric(rs,cost):
+              x=[r[2]-cost for r in rs];n=len(x);w=sum(a>0 for a in x)
+              g=sum(a for a in x if a>0);l=-sum(a for a in x if a<0)
+              eq=peak=1.;dd=0
+              for a in x:eq*=1+a;peak=max(peak,eq);dd=max(dd,1-eq/peak)
+              return dict(n=n,win=w/n if n else None,net_pct=(eq-1)*100,pf=g/l if l else None,dd_pct=dd*100)
+          def good(m,minn):
+              return m['n']>=minn and m['win']>=.75 and m['net_pct']>0 and (m['pf'] is None or m['pf']>=1.2) and m['dd_pct']<=10
+          tried=0;sel=[];trainpass=0
+          for key,sig in signals.items():
+              for hold in (1,5,15,30,60,240):
+                  tried+=1
+                  tr=metric(replay(sig,0,t,hold),costs[1])
+                  if not good(tr,50):continue
+                  trainpass+=1
+                  va=metric(replay(sig,t,u,hold),costs[1])
+                  if good(va,20):sel.append((va['net_pct'],key,hold,tr,va))
+          frozen={}
+          for x in sel:
+              k=(x[1][-1],x[2])
+              if k not in frozen or x[0]>frozen[k][0]:frozen[k]=x
+          results=[]
+          for _,key,hold,tr,va in frozen.values():
+              rr=replay(signals[key],u,n,hold);scenarios={str(k):metric(rr,k) for k in costs}
+              row=dict(instrument=S,key=key,hold=hold,train=tr,validation=va,test=scenarios)
+              log('FX_RESULT',row);results.append(row)
+          log('FX_SUMMARY',dict(instrument=S,configurations=tried,training_pass=trainpass,validation_pass=len(sel),locked_test=len(results),positive_75_min20_at_10bp=sum(good(r['test']['0.001'],20) for r in results),certified=0))
+          PY
