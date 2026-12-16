@@ -1,0 +1,156 @@
+name: CVP public neural attention intraday
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-neural-attention.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        symbol: [BTCUSDT, ETHUSDT, SOLUSDT]
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      SYMBOL: ${{ matrix.symbol }}
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install numerical engine
+        run: |
+          python -m pip install --only-binary=:all: numpy==2.2.6 numba==0.61.2 scikit-learn==1.6.1
+      - name: Compare neural tree and statistical models with attention ablation
+        run: |
+          python - <<'PY'
+          import csv,datetime as dt,hashlib,io,itertools,json,os,time,urllib.request,zipfile
+          import numpy as np
+          from numba import njit
+          S=os.environ['SYMBOL']
+          def log(tag,v):print(tag,json.dumps(v,allow_nan=False),flush=True)
+          def fetch(url):
+              with urllib.request.urlopen(url,timeout=30) as r:return r.read(64*1024*1024+1)
+          def archive(period,stamp,start,days):
+              name=f'{S}-1m-{stamp}.zip'
+              url=f'https://data.binance.vision/data/spot/{period}/klines/{S}/1m/{name}'
+              raw=fetch(url);assert len(raw)<=64*1024*1024
+              digest=hashlib.sha256(raw).hexdigest();assert digest==fetch(url+'.CHECKSUM').decode().split()[0].lower()
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  assert len(z.namelist())==1
+                  with z.open(z.namelist()[0]) as f:
+                      rows=[(int(x[0])//1000 if int(x[0])>10**14 else int(x[0]),*map(float,x[1:6]),float(x[8]),float(x[9])) for x in csv.reader(io.TextIOWrapper(f)) if x and x[0].isdigit()]
+              a=np.asarray(rows,dtype=np.float64)
+              assert len(a)==days*1440
+              assert a[0,0]==int(dt.datetime.combine(start,dt.time(),tzinfo=dt.timezone.utc).timestamp()*1000)
+              assert np.all(np.diff(a[:,0])==60000)
+              return a,digest
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.metrics import brier_score_loss,log_loss
+          from concurrent.futures import ThreadPoolExecutor
+          # Complete 2025 through Nov 2026, plus fixed latest completed December days.
+          jobs=[]
+          for year in (2025,2026):
+              for month in range(1,13 if year==2025 else 12):
+                  d=dt.date(year,month,1); end=dt.date(year+(month==12),month%12+1,1)
+                  jobs.append(('monthly',f'{year}-{month:02d}',d,(end-d).days))
+          for day in range(1,16):
+              d=dt.date(2026,12,day);jobs.append(('daily',d.isoformat(),d,1))
+          def load(j):
+              a,sha=archive(*j);return a,(j[1],sha)
+          with ThreadPoolExecutor(max_workers=3) as pool:
+              result=list(pool.map(load,jobs))
+          digests=dict(x[1] for x in result)
+          a=np.concatenate([x[0] for x in result]);del result
+          ts=a[:,0].astype(np.int64)
+          o,h,l,c,v,trades,buy=[np.ascontiguousarray(a[:,i]) for i in range(1,8)]
+          assert np.all(np.isfinite(a)) and np.all(np.diff(ts)==60000) and np.all(l>0) and np.all(l<=np.minimum(o,c)) and np.all(h>=np.maximum(o,c))
+          assert np.all(v>=0) and np.all(buy>=0) and np.all(buy<=v+1e-8)
+          n=len(c)
+          def ixdate(y,m,d):return int(np.searchsorted(ts,int(dt.datetime(y,m,d,tzinfo=dt.timezone.utc).timestamp()*1000)))
+          nov=ixdate(2026,11,1);dec=ixdate(2026,12,1);locked=ixdate(2026,12,8)
+          log('HYBRID_DATA',{'symbol':S,'minutes':n,'firstUtc':dt.datetime.fromtimestamp(ts[0]/1000,dt.timezone.utc).isoformat(),'lastUtc':dt.datetime.fromtimestamp(ts[-1]/1000,dt.timezone.utc).isoformat(),'archiveHashes':digests,'nov':nov,'dec':dec,'locked':locked})
+          def roll(x,k):
+              z=np.concatenate(([0.],np.cumsum(x)));out=np.zeros(n);out[k-1:]=z[k:]-z[:-k];return out
+          ret=np.log(c/o)
+          cols=[]
+          for k in (3,5,15,30,60,240):
+              mom=np.zeros(n);mom[k:]=np.log(c[k:]/c[:-k])
+              total=roll(v,k);bv=roll(buy,k)
+              imb=np.divide(2*bv-total,total,out=np.zeros(n),where=total>0)
+              vol=np.sqrt(np.maximum(roll(ret*ret,k)/k,0))
+              cols.extend([mom,imb,vol,np.log1p(roll(trades,k)/k)])
+          hour=(ts//60000)%1440;phase=hour*2*np.pi/1440
+          cols.extend([np.sin(phase),np.cos(phase)])
+          X=np.column_stack(cols).astype(np.float32);del cols
+          assert np.all(np.isfinite(X))
+          from sklearn.neural_network import MLPClassifier
+          from sklearn.ensemble import HistGradientBoostingClassifier
+          from collections import Counter
+          # Daily attention is slow context only. Conservative two-complete-day lag.
+          # Historical availability at that lag is an assumption, not archived vintages.
+          title={'BTCUSDT':'Bitcoin','ETHUSDT':'Ethereum','SOLUSDT':'Solana_(blockchain)'}[S]
+          import urllib.parse
+          url='https://wikimedia.org/api/rest_v1/metrics/pageviews/per-article/en.wikipedia/all-access/user/'+urllib.parse.quote(title,safe='')+'/daily/2024120100/2026121300'
+          req=urllib.request.Request(url,headers={'User-Agent':'CVP-public-research/1.0 (noncommercial benchmark)'})
+          attention=None
+          try:
+              with urllib.request.urlopen(req,timeout=30) as r: pv=json.load(r)
+              counts={dt.datetime.strptime(x['timestamp'],'%Y%m%d%H').date():int(x['views']) for x in pv['items']}
+              assert all(x>=0 for x in counts.values())
+              dates=[dt.datetime.fromtimestamp(int(t)/1000,dt.timezone.utc).date() for t in ts[::1440]]
+              z=[]
+              for d in dates:
+                  day=d-dt.timedelta(days=2)
+                  values=np.asarray([counts[day-dt.timedelta(days=i)] for i in range(8)],dtype=float)
+                  z.append([np.log1p(values[0]),np.log1p(values[0])-np.mean(np.log1p(values[1:])),np.log1p(values[0])-np.log1p(values[1])])
+              attention=np.repeat(np.asarray(z,dtype=np.float32),1440,axis=0)
+              assert len(attention)==n and np.all(np.isfinite(attention))
+              log('ATTENTION_DATA',{'symbol':S,'title':title,'days':len(counts),'features':3,'lagDays':2,'vintageVerified':False})
+          except Exception as e:
+              attention=None
+              log('ATTENTION_UNAVAILABLE',{'symbol':S,'error':type(e).__name__})
+          primary=.001
+          @njit
+          def paper(idx,prob,threshold,hold,cost):
+              count=win=0;eq=peak=1.;dd=total=0.;last=-1
+              for k in range(len(idx)):
+                  i=idx[k];e=i+2;j=e+hold
+                  if prob[k]<threshold or e<=last:continue
+                  r=o[j]/o[e]*(1-cost)-1
+                  count+=1;win+=r>0;eq*=1+r;peak=max(peak,eq);dd=max(dd,1-eq/peak);total+=r;last=j
+              return count,win,eq-1,dd,total
+          def fmt(m):
+              k,w,net,dd,total=m
+              return {'n':int(k),'win':float(w/k) if k else None,'netPct':float(net*100),'closedTradeDdPct':float(dd*100),'meanBps':float(total/k*10000) if k else None}
+          # Same samples, features and costs for all model families. Fixed CPU budget.
+          # Dec 8-15 reused diagnostic, NOT new independent holdout.
+          datasets={'market':X}
+          if attention is not None:datasets['market_attention']=np.column_stack((X,attention))
+          for hold in (1,5,15,30):
+              def split(lo,hi,stride=1):return np.arange(max(lo,240),hi-hold-2,stride,dtype=np.int64)
+              old=split(240,nov,30);recent=split(nov,dec,2)
+              idx=np.concatenate((old,recent));val=split(dec,locked);test=split(locked,n)
+              def y(i):return (o[i+2+hold]/o[i+2]*(1-primary)-1>0).astype(np.int8)
+              yi,yv,yt=y(idx),y(val),y(test);prior=float(y(recent).mean())
+              log('NEURAL_BASELINE',{'symbol':S,'hold':hold,'testBrier':float(np.mean((yt-prior)**2))})
+              for feature_set,F in datasets.items():
+                  scaler=StandardScaler().fit(F[idx])
+                  a0=scaler.transform(F[idx]);av=scaler.transform(F[val]);at=scaler.transform(F[test])
+                  for family in ('logistic','tree','mlp'):
+                      if family=='logistic':model=LogisticRegression(C=.1,max_iter=150,random_state=0)
+                      elif family=='tree':model=HistGradientBoostingClassifier(max_iter=60,max_leaf_nodes=15,min_samples_leaf=100,l2_regularization=1.,random_state=0,early_stopping=False)
+                      else:model=MLPClassifier(hidden_layer_sizes=(32,16),alpha=.01,max_iter=35,batch_size=256,random_state=0,early_stopping=False)
+                      started=time.perf_counter();model.fit(a0,yi)
+                      vp=model.predict_proba(av)[:,1];tp=model.predict_proba(at)[:,1]
+                      candidates=[]
+                      for threshold in (.50,.55,.60,.65,.70,.75,.80):
+                          m=paper(val,vp,threshold,hold,primary)
+                          if m[0]>=10 and m[2]>0 and m[3]<=.10 and m[4]>0:candidates.append((m[4]/m[0],threshold,m))
+                      chosen=max(candidates,key=lambda x:(x[0],-x[1])) if candidates else None
+                      log('NEURAL_RESULT',{'symbol':S,'hold':hold,'family':family,'features':feature_set,'trainN':len(idx),'fitSeconds':time.perf_counter()-started,'validationBrier':float(brier_score_loss(yv,vp)),'testBrier':float(brier_score_loss(yt,tp)),'validationQualified':len(candidates),'threshold':chosen[1] if chosen else None,'validation':fmt(chosen[2]) if chosen else None,'diagnosticTest':fmt(paper(test,tp,chosen[1],hold,primary)) if chosen else None,'certified':False})
+          PY
