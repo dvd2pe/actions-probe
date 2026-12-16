@@ -37,7 +37,10 @@ jobs:
               print(code); sys.exit(1)
           token=os.environ.get('BRIDGE_TOKEN','')
           cfg=os.environ.get('BRIDGE_CONFIG','')
-          if not token or not cfg: fail('BRIDGE_AUTH_MISSING')
+          if not token: fail('BRIDGE_TOKEN_MISSING')
+          print('BRIDGE_TOKEN_PRESENT')
+          if not cfg: fail('BRIDGE_CONFIG_MISSING')
+          print('BRIDGE_CONFIG_PRESENT')
           try:
               c=json.loads(cfg)
               repo,ref,ledger,marker=[c[k] for k in ('repo','ref','ledger','probe_path')]
