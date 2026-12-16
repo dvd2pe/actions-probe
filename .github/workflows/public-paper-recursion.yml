@@ -10,7 +10,7 @@ on:
         required: true
         default: '1'
         type: choice
-        options: ['1','2']
+        options: ['1','2','3','4','5','6']
       parent:
         description: First run ID, required for hop two
         required: false
@@ -25,7 +25,7 @@ jobs:
   research:
     if: github.ref == 'refs/heads/public-feed-recursion-test'
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 18
     environment: private-ledger-bridge
     env:
       HOP: ${{ inputs.hop || '1' }}
@@ -70,8 +70,8 @@ jobs:
           def stopped(s):
               return s.get('overall') in ('STOP','DONE') or all(g.get('status')=='GREEN' for g in s['gates'])
           hop=os.environ['HOP']; rid=os.environ['GITHUB_RUN_ID']; attempt=os.environ['GITHUB_RUN_ATTEMPT']; parent=os.environ['PARENT']
-          if hop not in ('1','2') or (hop=='2' and (not re.fullmatch(r'[0-9]+',parent) or parent==rid)):fail('HOP_INVALID')
-          horizon=15 if hop=='1' else 300
+          if hop not in ('1','2','3','4','5','6') or (hop!='1' and (not re.fullmatch(r'[0-9]+',parent) or parent==rid)):fail('HOP_INVALID')
+          horizon=[60,300,900,60,300,900][int(hop)-1]
           root=ledger.rsplit('/',1)[0]+'/evidence/recursive/'
           p=root+'hosted-paper-'+rid+'-'+attempt+'.json'
           try:
@@ -80,10 +80,10 @@ jobs:
               if not valid_state(s):fail('PAPER_ONLY_REQUIRED')
               if stopped(s):
                   print('LEDGER_STOP');sys.exit(0)
-              if hop=='2':
+              if hop!='1':
                   # Parent attempt is recorded explicitly in the private ledger after completion.
                   prev=s.get('poll',{}).get('hostedPaperBatch',{})
-                  if prev.get('runId')!=parent or prev.get('hop')!=1:fail('PARENT_NOT_PERSISTED')
+                  if prev.get('runId')!=parent or prev.get('hop')!=int(hop)-1:fail('PARENT_NOT_PERSISTED')
                   _,proof=get(prev['evidence'])
                   if proof.get('runId')!=parent or proof.get('status')!='SETTLED':fail('PARENT_EVIDENCE_INVALID')
           except Exception:fail('PRIVATE_PREFLIGHT_FAILED')
@@ -103,6 +103,7 @@ jobs:
               if not all(math.isfinite(z) for z in (bid,bsize,ask,asize,bt)) or not (0<bid<=ask and bsize>0 and asize>0 and seq>0 and abs(end-bt)<=1000):raise ValueError('BOOK_INVALID_OR_STALE')
               return {'bid':bid,'ask':ask,'bidSize':bsize,'askSize':asize,'bookTime':bt,'seq':seq,'started':start,'received':end}
           fee=.006; slip=.0005; alloc=10
+          fee_scenarios=[.0005,.0015,.006]
           def err(e):return 'HTTP_'+str(e.code) if isinstance(e,urllib.error.HTTPError) else type(e).__name__
           def entry(pair):
               try:
@@ -114,18 +115,48 @@ jobs:
                   momentum=a[10][4]/a[5][4]-1; v=sum(x[5] for x in a[6:]); pv=sum(x[5] for x in a[1:6])
                   predicted=now(); b=quote(pair); qty=alloc/(b['ask']*(1+slip)*(1+fee))
                   models=[]
-                  for name,long in [('momentum',momentum>0),('reversal',momentum<0),('volume_momentum',momentum>0 and v>pv)]:
+                  for name,long in [('momentum',momentum>0),('reversal',momentum<0),('volume_momentum',momentum>0 and v>pv),('cost_filtered_momentum',momentum>((1+fee)/(1-fee)*(1+slip)/(1-slip)*b['ask']/b['bid']-1))]:
                       action='LONG' if long and qty<=b['askSize'] else ('REJECTED_DEPTH' if long else 'CASH')
                       models.append({'model':name,'action':action,'qty':qty if action=='LONG' else 0,'allocationEUR':alloc if action=='LONG' else 0})
                   return {'pair':pair,'ok':True,'predictedAt':predicted,'cutoff':cutoff,'candles':a,'momentum':momentum,'volume':v,'previousVolume':pv,'entry':b,'deadline':b['received']+horizon*1000,'models':models}
               except Exception as e:return {'pair':pair,'ok':False,'error':err(e)}
           pairs=['BTC-EUR','ETH-EUR','SOL-EUR']
+          # Four fixed historical wallet candidates and four challenger families; no claims of independent trades.
+          research_end=now()
+          def winner_slots():
+              try:
+                  raw=api('/contents/'+urllib.parse.quote(ledger.rsplit('/',1)[0]+'/batch39_research_split.mjs',safe='/')+'?ref='+urllib.parse.quote(ref,safe=''))
+                  source=base64.b64decode(raw['content']).decode()
+                  match=re.search(r'const wallets=\[([^\]]+)\]',source)
+                  wallets=re.findall(r'0x[0-9a-fA-F]{40}',match.group(1))
+                  if len(wallets)!=4 or len(set(wallets))!=4:raise ValueError('WALLET_COHORT')
+                  return wallets
+              except Exception:return []
+          def research_wallet(wallet):
+              start=research_end-86400000
+              out={'wallet':wallet,'start':start,'end':research_end,'eligibleForPromotion':False}
+              try:
+                  for kind in ('userFillsByTime','userFunding'):
+                      body={'type':kind,'user':wallet,'startTime':start,'endTime':research_end}
+                      req=urllib.request.Request('https://api.hyperliquid.xyz/info',data=json.dumps(body).encode(),headers={'Content-Type':'application/json','Accept':'application/json'},method='POST')
+                      with urllib.request.urlopen(req,timeout=5) as r:data=json.load(r)
+                      if not isinstance(data,list):raise ValueError('INVALID_RESPONSE')
+                      out[kind]=data
+                  out['status']='RAW_FILLS_AND_FUNDING_OBSERVED'
+                  out['possiblyTruncated']=len(out['userFillsByTime'])>=2000 or len(out['userFunding'])>=500
+              except Exception as e:out['status']='DATA_ERROR';out['error']=err(e)
+              return out
           with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex: entries=list(ex.map(entry,pairs))
           row={'schema':'HOSTED_PAPER_BATCH_V1','status':'FROZEN','mode':'PAPER_ONLY','runId':rid,'attempt':attempt,'hop':int(hop),'parent':parent or None,'horizonSeconds':horizon,'ledgerSha':ledger_sha,'frozenAt':now(),'feePerSide':fee,'slippagePerSide':slip,'realEUR':0,'officialEURUnchanged':True,'entries':entries,'limits':'Exploratory challengers only, no winner certification, no real fills, no additive PNL.'}
+          row['feeScenarios']=fee_scenarios
+          row['researchPlan']={'walletSlots':4,'challengerSlots':4,'walletLookbackHours':24,'winnerQualification':'Requires conservative flat-to-flat reconstruction, duration, funding completeness and out-of-sample replication; not certified.'}
           try: frozen_sha=put(p,row)
           except Exception:fail('FREEZE_PERSISTENCE_FAILED')
           print('COHORT_FROZEN_PRIVATE')
           valid=[x for x in entries if x['ok']]
+          wallets=winner_slots()
+          pool=concurrent.futures.ThreadPoolExecutor(max_workers=4)
+          winner_futures=[pool.submit(research_wallet,w) for w in wallets]
           def settle(x):
               d=x['deadline']; book=None; errors=[]
               while now()<d:time.sleep(min(.25,max(0,(d-now())/1000)))
@@ -147,12 +178,15 @@ jobs:
                   else:
                       net=m['qty']*book['bid']*(1-slip)*(1-fee)-alloc
                       o.update(status='MODELED_CLOSE',pnlEUR=net,returnNet=net/alloc)
+                      o['feeSensitivity']=[{'feePerSide':f,'returnNet':(alloc/(x['entry']['ask']*(1+slip)*(1+f))*book['bid']*(1-slip)*(1-f))/alloc-1} for f in fee_scenarios if alloc/(x['entry']['ask']*(1+slip)*(1+f))<=min(x['entry']['askSize'],book['bidSize'])]
                   outcomes.append(o)
               return {'pair':x['pair'],'deadline':d,'exit':book,'errors':errors,'outcomes':outcomes}
           with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex: exits=list(ex.map(settle,valid))
+          winner_results=[f.result() for f in winner_futures];pool.shutdown()
+          row['winnerResearch']=winner_results
           rows=[o for x in exits for o in x['outcomes']]
           closed=[x for x in rows if x['status']=='MODELED_CLOSE']
-          row.update(status='SETTLED',settledAt=now(),exits=exits,summary={'validPairs':len(valid),'closed':len(closed),'positive':sum(x['pnlEUR']>0 for x in closed),'missed':sum(x['status']=='MISSED_TIMELY_EXIT' for x in rows),'certified':0})
+          row.update(status='SETTLED',settledAt=now(),exits=exits,summary={'validPairs':len(valid),'closed':len(closed),'positive':sum(x['pnlEUR']>0 for x in closed),'missed':sum(x['status']=='MISSED_TIMELY_EXIT' for x in rows),'certified':0,'walletQueriesSucceeded':sum(w.get('status')=='RAW_FILLS_AND_FUNDING_OBSERVED' for w in winner_results),'walletSlots':len(wallets),'challengerSlots':4})
           try:
               put(p,row,frozen_sha)
               sha,s=get(ledger)
@@ -163,14 +197,15 @@ jobs:
           except Exception:fail('SETTLEMENT_PERSISTENCE_FAILED')
           print('PAPER_BATCH_SETTLED_PRIVATE')
           print('VALID_PUBLIC_PAIRS',len(valid),'MODELED_CLOSES',len(closed))
-          if not stopped(s) and hop=='1':
-              with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('successor=yes\n')
-          if hop=='2':print('BOUNDED_RESEARCH_COMPLETE')
+          if not stopped(s) and int(hop)<6:
+              with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('successor=yes\nnext_hop='+str(int(hop)+1)+'\n')
+          if hop=='6':print('BOUNDED_RESEARCH_COMPLETE')
           PY
       - name: Dispatch bounded next batch
         if: success() && steps.paper.outputs.successor == 'yes'
         env:
           GH_TOKEN: ${{ github.token }}
+          NEXT_HOP: ${{ steps.paper.outputs.next_hop }}
         run: |
-          gh workflow run public-paper-recursion.yml --repo "$GITHUB_REPOSITORY" --ref public-feed-recursion-test -f hop=2 -f parent="$GITHUB_RUN_ID"
+          gh workflow run public-paper-recursion.yml --repo "$GITHUB_REPOSITORY" --ref public-feed-recursion-test -f hop="$NEXT_HOP" -f parent="$GITHUB_RUN_ID"
           echo PAPER_SUCCESSOR_DISPATCHED
