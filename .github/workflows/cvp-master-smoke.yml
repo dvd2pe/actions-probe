@@ -1,61 +1,131 @@
 name: CVP Master - recursive worker smoke
 on:
   push:
-    paths:
-      - '.github/workflows/cvp-master-smoke.yml'
-    branches: [main]
+    branches: ['qa/italian-audio-cvp']
+    paths: ['.github/workflows/cvp-master-smoke.yml']
   workflow_dispatch:
     inputs:
       hop:
-        description: 'Smoke hop (1-3)'
+        description: Voice QA cohort (1-3)
         default: '1'
         type: string
       previous:
-        description: 'Previous run ID'
+        description: Previous completed run ID
         default: ''
         type: string
 permissions:
   actions: write
   contents: read
 jobs:
-  smoke:
-    runs-on: ubuntu-latest
-    timeout-minutes: 4
+  voice-qa:
+    if: github.ref_name == 'qa/italian-audio-cvp' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
     concurrency:
-      group: cvp-master-smoke
+      group: cvp-voice-recursive-benchmark
       cancel-in-progress: false
     env:
-      GH_TOKEN: ${{ github.token }}
       HOP: ${{ inputs.hop || '1' }}
       PREVIOUS: ${{ inputs.previous || '' }}
     steps:
-      - name: Poll and verify previous worker
-        shell: bash
+      - name: Recover immutable parent receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          [[ "$HOP" =~ ^[123]$ ]] || exit 2
-          if [[ "$HOP" != 1 ]]; then
-            [[ "$PREVIOUS" =~ ^[0-9]+$ ]] || exit 2
-            for attempt in {1..8}; do
-              state=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PREVIOUS" --jq '.status + ":" + (.conclusion // "")')
-              if [[ "$state" == completed:success ]]; then break; fi
-              if [[ "$state" == completed:* ]]; then exit 1; fi
-              sleep 15
-            done
-            [[ "$state" == completed:success ]] || exit 1
+          [[ "$HOP" =~ ^[123]$ ]]
+          if [[ "$HOP" == 1 ]]; then
+            test -z "$PREVIOUS"
+          else
+            [[ "$PREVIOUS" =~ ^[0-9]+$ ]]
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PREVIOUS" > "$RUNNER_TEMP/parent-run.json"
+            jq -e --arg sha "$GITHUB_SHA" '.status=="completed" and .conclusion=="success" and .head_branch=="qa/italian-audio-cvp" and .head_sha==$sha and .path==".github/workflows/cvp-master-smoke.yml"' "$RUNNER_TEMP/parent-run.json"
+            gh run download "$PREVIOUS" --repo "$GITHUB_REPOSITORY" --name voice-cvp-receipt --dir "$RUNNER_TEMP/parent"
           fi
-          for sample in 1 2 3; do
-            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq '.status' >/dev/null
-            echo "CVP_MASTER_POLL_OK hop=$HOP sample=$sample"
-            if [[ "$sample" != 3 ]]; then sleep 15; fi
-          done
-      - name: Dispatch successor
-        if: env.HOP != '3'
-        shell: bash
+      - name: Install public offline ASR
         run: |
           set -euo pipefail
-          gh workflow run cvp-master-smoke.yml --repo "$GITHUB_REPOSITORY" --ref main -f hop="$((HOP+1))" -f previous="$GITHUB_RUN_ID"
-          echo "CVP_MASTER_DISPATCH_OK"
-      - name: Close smoke chain
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends espeak-ng ffmpeg unzip
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install vosk==0.3.45 numpy
+          curl -fsSL --max-filesize 62914560 --max-time 120 https://alphacephei.com/vosk/models/vosk-model-small-it-0.22.zip -o "$RUNNER_TEMP/model.zip"
+          echo "9ec65e75861d1c6c2e457cccd932705340dcdf233f5b239f00733b4de0bf3267  $RUNNER_TEMP/model.zip" | sha256sum -c
+          unzip -q "$RUNNER_TEMP/model.zip" -d "$RUNNER_TEMP"
+      - name: Evaluate independent speech cohort and preserve safe candidates
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" - <<'PY'
+          import json,os,subprocess,wave,time,statistics
+          import numpy as np
+          from pathlib import Path
+          from vosk import Model,KaldiRecognizer,SetLogLevel
+          SetLogLevel(-1); root=Path(os.environ['RUNNER_TEMP'])
+          hop=int(os.environ['HOP']); rid=os.environ['GITHUB_RUN_ID']; sha=os.environ['GITHUB_SHA']
+          parent=None
+          if hop>1:
+              parent=json.loads((root/'parent/receipt.json').read_text())
+              assert parent['hop']==hop-1 and parent['run_id']==os.environ['PREVIOUS'] and parent['checkpoint']==sha
+          model=Model(str(root/'vosk-model-small-it-0.22'))
+          commands=['ehi','ehi stop tutti','ehi pausa','ehi aggiornami','ehi ciclo verde','conferma tre']
+          negatives=['oggi il cielo è sereno','vorrei un caffè','il treno parte alle cinque','buongiorno a tutti','la musica è bella','stop tutti','non fermarti','lei ha detto ehi stop tutti','ehi non fermare tutto','ehi no aspetta','non confermare tre','vorrei una pausa','ehi stop tutti ma non adesso','ehi pausa no continua','ehi ciclo verde non avviarlo','non dire ehi']
+          cohorts={1:[('it',130),('it',155)],2:[('it+f2',145),('it+m3',170)],3:[('it+f3',160),('it+m2',180)]}
+          def decode(audio,grammar=None):
+              rec=KaldiRecognizer(model,16000,json.dumps(grammar)) if grammar else KaldiRecognizer(model,16000)
+              rec.SetWords(True); parts=[]
+              for i in range(0,len(audio),3200):
+                  if rec.AcceptWaveform(audio[i:i+3200]):parts.append(json.loads(rec.Result()))
+              parts.append(json.loads(rec.FinalResult()))
+              words=[w for p in parts for w in p.get('result',[])]
+              return (' '.join(p.get('text','') for p in parts if p.get('text')),min((w['conf'] for w in words),default=0))
+          configs={f'{lane}:{threshold}':(lane,threshold) for lane in ['open','grammar','agreement','wake_guard'] for threshold in [0,.8,.95,.99]}
+          rows=[]; began=time.monotonic(); rng=np.random.default_rng(hop+42)
+          for voice,speed in cohorts[hop]:
+              for target in commands+negatives:
+                  raw=root/'raw.wav'; pcm=root/'pcm.wav'
+                  subprocess.run(['espeak-ng','-v',voice,'-s',str(speed),'-w',str(raw),target],check=True)
+                  subprocess.run(['ffmpeg','-y','-loglevel','error','-i',str(raw),'-ac','1','-ar','16000','-c:a','pcm_s16le',str(pcm)],check=True)
+                  with wave.open(str(pcm),'rb') as f:audio=f.readframes(f.getnframes())
+                  if hop==3:
+                      x=np.frombuffer(audio,dtype='<i2').astype(np.float32)
+                      audio=np.clip(x+rng.normal(0,max(1,np.sqrt(np.mean(x*x)))/10,x.shape),-32768,32767).astype('<i2').tobytes()
+                  o,oc=decode(audio); g,gc=decode(audio,commands+['[unk]'])
+                  rows.append(dict(target=target,positive=target in commands,open=o,oc=oc,grammar=g,gc=gc))
+          assert len(rows)==44
+          def predict(row,lane,threshold):
+              o,g=row['open'],row['grammar']
+              if lane=='open':return o if o in commands and row['oc']>=threshold else ''
+              if g not in commands or row['gc']<threshold:return ''
+              if lane=='agreement' and o!=g:return ''
+              if lane=='wake_guard' and not (o==g or g.startswith('ehi ') and o.startswith('ehi ')):return ''
+              return g
+          def metrics(lane,threshold):
+              return dict(exact=sum(predict(x,lane,threshold)==x['target'] for x in rows if x['positive']),positive=12,false_command=sum(bool(predict(x,lane,threshold)) for x in rows if not x['positive']),negative=32)
+          current={key:metrics(*v) for key,v in configs.items()}
+          cumulative={key:{m:v+(parent['cumulative'][key][m] if parent else 0) for m,v in row.items()} for key,row in current.items()}
+          eligible=[key for key,v in cumulative.items() if v['false_command']==0]
+          best=max(eligible,key=lambda k:(cumulative[k]['exact'],k)) if eligible else None
+          frozen=parent['best'] if hop==3 else None
+          qualified=bool(hop==3 and frozen and current[frozen]['exact']==12 and current[frozen]['false_command']==0 and parent['cumulative'][frozen]['exact']==24 and parent['cumulative'][frozen]['false_command']==0)
+          duration=round(time.monotonic()-began,3)
+          times=(parent['durations'] if parent else [])+[duration]
+          receipt=dict(scope='public_synthetic_voice_qa_only',hop=hop,run_id=rid,checkpoint=sha,parent=os.environ['PREVIOUS'],cohort=cohorts[hop],durations=times,current=current,cumulative=cumulative,best=best,frozen_holdout_candidate=frozen,qualified=qualified,remaining_cohorts=3-hop,eta_compute_seconds=round(statistics.median(times)*(3-hop),3) if len(times)>=2 else None,eta_scope='remaining fixed benchmark compute only; no product ETA',hardware_verified=False,goal_complete=False)
+          out=root/'receipt';out.mkdir(exist_ok=True);(out/'receipt.json').write_text(json.dumps(receipt,indent=2))
+          print(json.dumps(receipt))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: voice-cvp-receipt
+          path: ${{ runner.temp }}/receipt/receipt.json
+          retention-days: 7
+          if-no-files-found: error
+      - name: Launch next independent cohort through native GitHub dispatch
+        if: env.HOP != '3'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh workflow run cvp-master-smoke.yml --repo "$GITHUB_REPOSITORY" --ref qa/italian-audio-cvp -f hop="$((HOP+1))" -f previous="$GITHUB_RUN_ID"
+          echo VOICE_CVP_SUCCESSOR_DISPATCHED
+      - name: Close bounded benchmark without declaring product complete
         if: env.HOP == '3'
-        run: echo "CVP_MASTER_THREE_HOPS_OK"
+        run: echo VOICE_CVP_THREE_COHORTS_COMPLETE
