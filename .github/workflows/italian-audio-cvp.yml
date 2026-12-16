@@ -1,0 +1,65 @@
+name: Public Italian offline speech benchmark
+on:
+  push:
+    branches: ['qa/italian-audio-cvp']
+    paths: ['.github/workflows/italian-audio-cvp.yml']
+permissions:
+  contents: read
+jobs:
+  speech:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Install public offline speech dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends espeak-ng ffmpeg
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --disable-pip-version-check vosk==0.3.45
+          curl -fsSL --retry 2 --max-time 120 --max-filesize 62914560 https://alphacephei.com/vosk/models/vosk-model-small-it-0.22.zip -o "$RUNNER_TEMP/model.zip"
+          echo "9ec65e75861d1c6c2e457cccd932705340dcdf233f5b239f00733b4de0bf3267  $RUNNER_TEMP/model.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/model.zip" -d "$RUNNER_TEMP"
+      - name: Measure positive and negative audio recognition
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" - <<'PY'
+          import json, os, subprocess, time, wave
+          from pathlib import Path
+          from vosk import Model, KaldiRecognizer, SetLogLevel
+          SetLogLevel(-1)
+          root=Path(os.environ['RUNNER_TEMP'])
+          model=Model(str(root/'vosk-model-small-it-0.22'))
+          positive=['ehi','ehi stop tutti','ehi pausa','ehi aggiornami','ehi ciclo verde','conferma tre']
+          negative=['oggi il cielo è sereno','vorrei un caffè','il treno parte alle cinque','buongiorno a tutti','la musica è bella','stop tutti']
+          rows=[]
+          for speed in [130,155,180]:
+              for target in positive+negative:
+                  wav=root/'raw.wav'; pcm=root/'pcm.wav'
+                  subprocess.run(['espeak-ng','-v','it','-s',str(speed),'-w',str(wav),target],check=True)
+                  subprocess.run(['ffmpeg','-y','-loglevel','error','-i',str(wav),'-ac','1','-ar','16000','-c:a','pcm_s16le',str(pcm)],check=True)
+                  with wave.open(str(pcm),'rb') as f: audio=f.readframes(f.getnframes())
+                  t=time.monotonic(); rec=KaldiRecognizer(model,16000)
+                  parts=[]
+                  for i in range(0,len(audio),3200):
+                      if rec.AcceptWaveform(audio[i:i+3200]): parts.append(json.loads(rec.Result())['text'])
+                  parts.append(json.loads(rec.FinalResult())['text'])
+                  heard=' '.join(x for x in parts if x).strip()
+                  rows.append(dict(input=target,speed=speed,heard=heard,match=heard==target,positive=target in positive,false_wake=target in negative and (heard=='ehi' or heard.startswith('ehi ')),ms=round((time.monotonic()-t)*1000)))
+          p=[r for r in rows if r['positive']]; n=[r for r in rows if not r['positive']]
+          summary=dict(scope='public_synthetic_audio_only',positive_exact=sum(r['match'] for r in p),positive_total=len(p),negative_false_wake=sum(r['false_wake'] for r in n),negative_total=len(n),hardware_verified=False,rows=rows)
+          print(json.dumps(summary,ensure_ascii=False))
+          assert len(rows)==36
+          PY
+  arm64-capability:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 3
+    steps:
+      - name: Check ARM64 and emulator prerequisites
+        run: |
+          set -euo pipefail
+          uname -m
+          test "$(uname -m)" = aarch64
+          if test -c /dev/kvm; then echo KVM_PRESENT; else echo KVM_ABSENT; fi
+          command -v adb || true
+          command -v emulator || true
+          echo ARM64_CPU_OK_NOT_PHONE_CERTIFICATION
