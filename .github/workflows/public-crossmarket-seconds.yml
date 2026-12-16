@@ -1,0 +1,112 @@
+name: CVP public cross-market second-scale prediction
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-crossmarket-seconds.yml']
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install CPU numerical stack
+        run: |
+          python -m pip install --only-binary=:all: numpy==2.2.6 numba==0.61.2 scikit-learn==1.6.1
+      - name: Compare own-market and intermarket lead-lag models
+        run: |
+          python - <<'PY'
+          import csv,datetime as dt,hashlib,io,json,urllib.request,zipfile,time
+          from concurrent.futures import ThreadPoolExecutor
+          import numpy as np
+          from numba import njit
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.ensemble import HistGradientBoostingClassifier
+          from sklearn.preprocessing import StandardScaler
+          symbols=('BTCUSDT','ETHUSDT','SOLUSDT')
+          def log(t,x):print(t,json.dumps(x,allow_nan=False),flush=True)
+          def fetch(url):
+              with urllib.request.urlopen(url,timeout=40) as r:
+                  b=r.read(64000001);assert len(b)<=64000000;return b
+          def load(job):
+              sym,day=job; date=dt.date(2026,12,day)
+              url=f'https://data.binance.vision/data/spot/daily/klines/{sym}/1s/{sym}-1s-{date.isoformat()}.zip'
+              raw=fetch(url);sha=hashlib.sha256(raw).hexdigest();assert sha==fetch(url+'.CHECKSUM').decode().split()[0].lower()
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  assert len(z.namelist())==1
+                  with z.open(z.namelist()[0]) as f:
+                      a=np.asarray([(int(x[0])//1000 if int(x[0])>10**14 else int(x[0]),*map(float,x[1:6]),float(x[8]),float(x[9])) for x in csv.reader(io.TextIOWrapper(f)) if x and x[0].isdigit()],dtype=np.float64)
+              assert a.shape==(86400,8) and np.all(np.isfinite(a))
+              assert a[0,0]==int(dt.datetime.combine(date,dt.time(),tzinfo=dt.timezone.utc).timestamp()*1000)
+              assert np.all(np.diff(a[:,0])==1000)
+              assert np.all(a[:,3]>0) and np.all(a[:,3]<=np.minimum(a[:,1],a[:,4])) and np.all(a[:,2]>=np.maximum(a[:,1],a[:,4]))
+              assert np.all(a[:,5:]>=0) and np.all(a[:,7]<=a[:,5]+1e-8)
+              return sym,day,a,sha
+          jobs=[(s,d) for s in symbols for d in range(1,16)]
+          with ThreadPoolExecutor(max_workers=4) as ex: raw=list(ex.map(load,jobs))
+          data={s:np.concatenate([x[2] for x in raw if x[0]==s]) for s in symbols}
+          hashes={f'{x[0]}-{x[1]:02d}':x[3] for x in raw};del raw
+          n=15*86400
+          assert all(len(a)==n and np.array_equal(a[:,0],data[symbols[0]][:,0]) for a in data.values())
+          log('CROSS_DATA',{'symbols':symbols,'bars':n*len(symbols),'lastUtc':'2026-12-15T23:59:59Z','hashes':hashes})
+          def roll(x,k):
+              cs=np.concatenate(([0.],np.cumsum(x)));out=np.zeros(n);out[k-1:]=cs[k:]-cs[:-k];return out
+          # Each observation at second i is fully closed before entry i+2.
+          # Cross-asset features are explicitly lagged another second.
+          own={};cross={}
+          for s,a in data.items():
+              c=a[:,4];v=a[:,5];buy=a[:,7];tr=a[:,6];features=[]
+              for k in (5,15,30,60,300):
+                  mom=np.zeros(n);mom[k:]=np.log(c[k:]/c[:-k]);total=roll(v,k)
+                  imb=np.divide(2*roll(buy,k)-total,total,out=np.zeros(n),where=total>0)
+                  features.extend([mom,imb,np.log1p(roll(tr,k)/k)])
+              own[s]=np.column_stack(features).astype(np.float32)
+          for s in symbols:
+              others=[]
+              for t in symbols:
+                  if t==s:continue
+                  lag=np.zeros_like(own[t]);lag[1:]=own[t][:-1];others.append(lag)
+              cross[s]=np.column_stack([own[s],*others])
+          # Chronological train Dec 1-7, selection Dec 8-11, diagnostic Dec 12-15.
+          # Prior December archive reused: NO independent forward certification.
+          trainEnd=7*86400;valEnd=11*86400;cost=.001
+          @njit
+          def paper(idx,prob,threshold,hold,cost,o):
+              count=win=0;eq=peak=1.;dd=total=0.;last=-1
+              for k in range(len(idx)):
+                  i=idx[k];e=i+2;j=e+hold
+                  if prob[k]<threshold or e<=last:continue
+                  r=o[j]/o[e]*(1-cost)-1;count+=1;win+=r>0;eq*=1+r;peak=max(peak,eq);dd=max(dd,1-eq/peak);total+=r;last=j
+              return count,win,eq-1,dd,total
+          def fmt(m):
+              k,w,net,dd,total=m
+              return {'n':int(k),'win':float(w/k) if k else None,'netPct':float(net*100),'closedTradeDdPct':float(dd*100),'meanBps':float(total/k*10000) if k else None}
+          for s in symbols:
+              o=np.ascontiguousarray(data[s][:,1])
+              for hold in (5,15,30,60,300):
+                  tr=np.arange(301,trainEnd-hold-2,10);va=np.arange(trainEnd,valEnd-hold-2,5);te=np.arange(valEnd,n-hold-2,5)
+                  def y(i):return (o[i+2+hold]/o[i+2]*(1-cost)-1>0).astype(np.int8)
+                  yt,yv,ye=y(tr),y(va),y(te);prior=float(yt.mean())
+                  base=float(np.mean((ye-prior)**2))
+                  log('CROSS_BASELINE',{'symbol':s,'holdSeconds':hold,'testBrier':base,'trainRate':prior})
+                  if len(np.unique(yt))<2:continue
+                  for arm,F in [('own',own[s]),('cross',cross[s])]:
+                      scaler=StandardScaler().fit(F[tr]);a=scaler.transform(F[tr]);v=scaler.transform(F[va]);t=scaler.transform(F[te])
+                      for family in ('logistic','tree'):
+                          model=LogisticRegression(C=.1,max_iter=150,random_state=0) if family=='logistic' else HistGradientBoostingClassifier(max_iter=45,max_leaf_nodes=15,min_samples_leaf=200,l2_regularization=1.,random_state=0,early_stopping=False)
+                          model.fit(a,yt);vp=model.predict_proba(v)[:,1];tp=model.predict_proba(t)[:,1]
+                          qualified=[]
+                          for threshold in (.5,.55,.6,.65,.7,.75,.8):
+                              m=paper(va,vp,threshold,hold,cost,o)
+                              if m[0]>=20 and m[2]>0 and m[3]<=.10 and m[4]>0:qualified.append((m[4]/m[0],threshold,m))
+                          chosen=max(qualified,key=lambda x:(x[0],-x[1])) if qualified else None
+                          log('CROSS_RESULT',{'symbol':s,'holdSeconds':hold,'arm':arm,'family':family,'trainN':len(tr),'testBrier':float(np.mean((ye-tp)**2)),'validationQualified':len(qualified),'threshold':chosen[1] if chosen else None,'validation':fmt(chosen[2]) if chosen else None,'diagnosticTest':{str(c):fmt(paper(te,tp,chosen[1],hold,c,o)) for c in (.0004,.001,.0024,.0039)} if chosen else None,'certified':False})
+          log('CROSS_DONE',{'plannedFits':60,'certified':0})
+          PY
