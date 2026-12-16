@@ -1,0 +1,141 @@
+name: CVP public winner replication diagnostic
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-winner-replication.yml']
+permissions:
+  contents: read
+concurrency:
+  group: public-winner-replication
+  cancel-in-progress: false
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Screen public leaderboard and audit complete positions
+        run: |
+          python3 - <<'PY'
+          import json,time,urllib.request,urllib.error,collections,statistics,math,re,hashlib,bisect
+          from decimal import Decimal as D
+          def get(url,p=None):
+              req=urllib.request.Request(url,data=json.dumps(p).encode() if p else None,headers={'Content-Type':'application/json','User-Agent':'public-research-diagnostic/1.0'})
+              with urllib.request.urlopen(req,timeout=35) as r:return json.load(r)
+          b=get('https://stats-data.hyperliquid.xyz/Mainnet/leaderboard')
+          rows=b['leaderboardRows']; eligible=[]
+          for x in rows:
+              try:
+                  w=dict(x['windowPerformances']); address=x['ethAddress']
+                  if not re.fullmatch('0x[a-fA-F0-9]{40}',address):continue
+                  pnl=[float(w[k]['pnl']) for k in ('week','month','allTime')]
+                  roi=[float(w[k]['roi']) for k in ('week','month')]
+                  equity=float(x['accountValue']); volume=float(w['month']['vlm']); daily=float(w.get('day',{}).get('vlm',0))
+                  if not all(math.isfinite(z) for z in pnl+roi+[equity,volume,daily]):continue
+                  if min(pnl)>0 and 0<roi[0]<=1 and 0<roi[1]<=2 and 1000<=equity<=1000000 and volume>=10000:
+                      eligible.append((min(roi[0],roi[1]/4),address,pnl,roi,equity,daily,volume))
+              except (ValueError,TypeError,KeyError):continue
+          active=[x for x in eligible if x[5]>=1000]
+          # Predeclare moderate turnover strata to reduce API truncation, not
+          # select on the reconstructed trade win rate.
+          selected=[]
+          for lower,upper in [(1,10),(10,30),(30,100)]:
+              pool=[x for x in active if lower<=x[6]/x[4]<upper]
+              selected.extend(sorted(pool,key=lambda x:x[0],reverse=True)[:2])
+          print('COHORT_SCREEN',json.dumps(dict(total=len(rows),eligible=len(eligible),active_eligible=len(active),sample=len(selected),selection='two highest capped ROI per monthly turnover/equity band 1-10,10-30,30-100')),flush=True)
+          assert selected
+          print('COHORT_FROZEN',hashlib.sha256(json.dumps(selected,sort_keys=True).encode()).hexdigest(),flush=True)
+          def pos(f):
+              p=D(f['startPosition']);return p,p+D(f['sz'])*(1 if f['side']=='B' else -1)
+          def rounds(raw):
+              groups=collections.defaultdict(list);prev={};active={};complete=[];gaps=amb=skipped=0
+              for f in {(x['coin'],x['tid'],x['time']):x for x in raw}.values():
+                  groups[(f['coin'],f['time'])].append(f)
+              for (c,t),g in sorted(groups.items()):
+                  if c.startswith('@') or '/' in c or any(f['side'] not in ('A','B') or D(f['sz'])<=0 or f.get('feeToken','USDC')!='USDC' or f.get('dir','').startswith(('Buy','Sell')) for f in g):
+                      skipped+=len(g);active.pop(c,None);prev.pop(c,None);continue
+                  if len(g)>1:
+                      p=prev.get(c);g=list(g);ordered=[]
+                      if p is None:
+                          ends={pos(f)[1] for f in g}
+                          starts=[f for f in g if pos(f)[0] not in ends]
+                          if len(starts)==1:p=pos(starts[0])[0]
+                      while g and p is not None:
+                          cand=[f for f in g if pos(f)[0]==p]
+                          if len(cand)!=1:break
+                          f=cand[0];g.remove(f);ordered.append(f);p=pos(f)[1]
+                      if g:
+                          amb+=len(g)+len(ordered);active.pop(c,None);prev.pop(c,None);continue
+                      g=ordered
+                  for f in g:
+                      p,n=pos(f);q=D(f['sz']);fee=D(f['fee']);pnl=D(f['closedPnl'])
+                      if c in prev and prev[c]!=p:gaps+=1;active.pop(c,None)
+                      prev[c]=n
+                      if p==0 and n!=0:active[c]=[t,pnl-fee,1 if n>0 else -1]
+                      elif c in active:
+                          a=active[c];flip=p*n<0
+                          a[1]+=pnl-(fee*abs(p)/q if flip else fee)
+                          if n==0 or flip:
+                              complete.append((a[0],t,a[1],c,a[2]));active.pop(c,None)
+                              if flip:active[c]=[t,-fee*abs(n)/q,1 if n>0 else -1]
+                      elif p*n<0:active[c]=[t,-fee*abs(n)/q,1 if n>0 else -1]
+              return complete,gaps,amb,skipped,len(active)
+          end=int(time.time()*1000);end=end//60000*60000-1
+          books={}
+          for coin in ('BTC','ETH','SOL'):
+              raw=get('https://api.hyperliquid.xyz/info',dict(type='candleSnapshot',req=dict(coin=coin,interval='1m',startTime=end+1-4320*60000,endTime=end)))
+              candles=sorted({int(x['t']):float(x['o']) for x in raw if int(x['T'])<=end}.items())
+              assert len(candles)>=4000 and all(b[0]-a[0]==60000 for a,b in zip(candles,candles[1:]))
+              books[coin]=dict(candles)
+              print('FOLLOWER_HISTORY',json.dumps(dict(coin=coin,bars=len(candles),first=candles[0][0],last=candles[-1][0])),flush=True)
+              time.sleep(4)
+          def leader_metric(rr):
+              n=len(rr);wins=sum(x[2]>0 for x in rr);net=sum((x[2] for x in rr),D(0))
+              return dict(n=n,win=wins/n if n else None,reported_net_usdc=str(net))
+          def follower_metric(rs,cost):
+              rr=[r-cost for r in rs];n=len(rr);eq=peak=1.;dd=0
+              for r in rr:eq*=1+r;peak=max(peak,eq);dd=max(dd,1-eq/peak)
+              return dict(n=n,win=sum(r>0 for r in rr)/n if n else None,net_pct=(eq-1)*100,dd_pct=dd*100)
+          audited=total_fills=complete=clean_count=replicated=0;records=[]
+          for i,(_,address,pnl,roi,equity,daily,volume) in enumerate(selected):
+              time.sleep(5)
+              try:
+                  raw=get('https://api.hyperliquid.xyz/info',dict(type='userFillsByTime',user=address,startTime=end-30*86400000,endTime=end,aggregateByTime=False))
+              except urllib.error.HTTPError as e:
+                  if e.code==429:
+                      print('RATE_LIMIT_STOP 429',flush=True);break
+                  raise
+              assert isinstance(raw,list)
+              rr,g,a,s,o=rounds(raw);audited+=1;total_fills+=len(raw);complete+=len(rr)
+              clean=len(raw)<2000 and g==0 and a==0
+              clean_count+=int(clean)
+              windows={}
+              for d in (1,7,30):
+                  w=d*86400000
+                  overall=leader_metric([x for x in rr if x[0]>=end-w and x[1]<=end])
+                  rolling=[]
+                  for stop in range(end-30*86400000+w,end+1,86400000):
+                      rolling.append(leader_metric([x for x in rr if x[0]>=stop-w and x[1]<=stop]))
+                  minn={1:3,7:20,30:100}[d]
+                  enough=[m for m in rolling if m['n']>=minn]
+                  windows[str(d)]=dict(latest=overall,total_windows=len(rolling),sampled_windows=len(enough),passing_windows=sum(m['win']>=.75 and D(m['reported_net_usdc'])>0 for m in enough),worst_win=min((m['win'] for m in enough),default=None))
+              # Fixed 100-USDC paper follower, one position at a time; delayed entry
+              # and exit at next minute open after at least 60 seconds. No leader fill price.
+              candidates=[]
+              for start,stop,pnl,coin,direction in sorted(rr):
+                  if coin not in books or stop-start<300000:continue
+                  entry=((start+60000+59999)//60000)*60000
+                  exit=((stop+60000+59999)//60000)*60000
+                  if entry>=stop or exit<=entry:continue
+                  bar=books[coin]
+                  if entry not in bar or exit not in bar:continue
+                  candidates.append((entry,exit,direction*(bar[exit]/bar[entry]-1)))
+              replay=[];last=-1
+              for entry,exit,r in sorted(candidates):
+                  if entry<=last:continue
+                  replay.append(r);last=exit
+              replicated+=len(replay)
+              result=dict(rank=i+1,fills=len(raw),complete=len(rr),coverage_gate=clean,gaps=g,ambiguous=a,skipped=s,open=o,windows=windows,delayed_paper_replay={str(bp):follower_metric(replay,bp/10000) for bp in (9,24,39)})
+              records.append(result);print('FOLLOWER_AUDIT',json.dumps(result),flush=True)
+          print('FOLLOWER_SUMMARY',json.dumps(dict(audited=audited,clean_wallets=clean_count,fills=total_fills,complete=complete,delayed_replays=replicated,certified=0)),flush=True)
+          assert audited==len(selected)
+          PY
