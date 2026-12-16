@@ -21,10 +21,13 @@ jobs:
       SYMBOL: ${{ matrix.symbol }}
       OPENBLAS_NUM_THREADS: '1'
     steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Install compiled numerical engine
         run: |
           python3 -m venv /tmp/cvp
-          /tmp/cvp/bin/pip install --disable-pip-version-check 'numpy==2.2.6' 'numba==0.61.2'
+          /tmp/cvp/bin/pip install --only-binary=:all: --disable-pip-version-check 'numpy==2.2.6' 'numba==0.61.2'
       - name: Benchmark identical kernels and screen original strategies
         run: |
           /tmp/cvp/bin/python - <<'PY'
