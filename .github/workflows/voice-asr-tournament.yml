@@ -30,6 +30,7 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" - <<'PY'
           import json, os, subprocess, time, re, statistics, resource
           from pathlib import Path
+          import wave, numpy as np
           from faster_whisper import WhisperModel
           root=Path(os.environ["RUNNER_TEMP"])
           t=time.monotonic()
@@ -46,7 +47,10 @@ jobs:
                   subprocess.run(['espeak-ng','-v','it','-s',str(speed),'-w',str(wav),target],check=True)
                   subprocess.run(['ffmpeg','-y','-loglevel','error','-i',str(wav),'-ac','1','-ar','16000','-c:a','pcm_s16le',str(pcm)],check=True)
                   t=time.monotonic()
-                  seg,_=model.transcribe(str(pcm),language="it",beam_size=1,temperature=0,condition_on_previous_text=False,without_timestamps=True)
+                  with wave.open(str(pcm),"rb") as stream:
+                      assert stream.getframerate()==16000 and stream.getnchannels()==1 and stream.getsampwidth()==2
+                      samples=np.frombuffer(stream.readframes(stream.getnframes()),dtype="<i2").astype(np.float32)/32768.0
+                  seg,_=model.transcribe(samples,language="it",beam_size=1,temperature=0,condition_on_previous_text=False,without_timestamps=True)
                   heard=norm(" ".join(s.text for s in seg)); expected=norm(target)
                   group="positive" if target in positive else "negative" if target in negative else "challenge"
                   rows.append(dict(input=target,speed=speed,heard=heard,match=heard==expected,group=group,wake=heard=="ehi" or heard.startswith("ehi "),ms=round((time.monotonic()-t)*1000)))
