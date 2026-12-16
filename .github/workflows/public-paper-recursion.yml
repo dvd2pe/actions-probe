@@ -329,6 +329,58 @@ jobs:
           row['summary']['arms']={arm:arm_summary(arm) for arm in ('control','challenger_v2')}
           row['summary']['controlSlots']=4
           row['summary']['challengerProtocol']='COST_DEPTH_V2_FIXED'
+          # Bounded deterministic controller, inspired by GLM worst-first QA.
+          # It only audits paper evidence; never changes frozen signals or orders.
+          def next_focus(window,forward_status):
+              if any(x['validPairs']<3 or x['missed']>0 for x in window[-3:]):
+                  return 'FEED_QUALITY'
+              if forward_status not in ('SETTLED_EXPLORATORY','UNSCORED_QUOTE','UNSCORED_DEPTH','UNSCORED_FREEZE_LATE','UNSCORED_FEED_PREFLIGHT'):
+                  return 'FORWARD_EVIDENCE'
+              return 'COST_AND_COVERAGE'
+          def controller_checks():
+              ok={'validPairs':3,'missed':0};bad={'validPairs':2,'missed':0};exitbad={'validPairs':3,'missed':1}
+              assert next_focus([bad,ok],'ENTRY_OBSERVED')=='FEED_QUALITY'
+              assert next_focus([exitbad],'SETTLED_EXPLORATORY')=='FEED_QUALITY'
+              assert next_focus([ok],'ENTRY_OBSERVED')=='FORWARD_EVIDENCE'
+              assert next_focus([ok],'SETTLED_EXPLORATORY')=='COST_AND_COVERAGE'
+              assert next_focus([bad,ok,ok,ok],'SETTLED_EXPLORATORY')=='COST_AND_COVERAGE'
+              return 5
+          checks=controller_checks()
+          previous=proof.get('adaptiveAudit',{})
+          prior_window=previous.get('window',[]) if previous.get('protocol')=='TECHNICAL_WORST_FIRST_V1' else []
+          if not isinstance(prior_window,list) or any(not isinstance(x,dict) or not isinstance(x.get('validPairs'),int) or not isinstance(x.get('missed'),int) or not isinstance(x.get('hop'),int) for x in prior_window):prior_window=[]
+          prior_summary=proof.get('summary')
+          if not prior_window and isinstance(prior_summary,dict) and isinstance(proof.get('hop'),int):
+              prior_window=[{'hop':proof['hop'],'validPairs':prior_summary['validPairs'],'missed':prior_summary['missed'],'closed':prior_summary['closed']}]
+          current={'hop':int(hop),'validPairs':row['summary']['validPairs'],'missed':row['summary']['missed'],'closed':row['summary']['closed']}
+          if prior_window and prior_window[-1]['hop']!=int(hop)-1:fail('AUDIT_PREDECESSOR_MISMATCH')
+          window=(prior_window+[current])[-12:]
+          forward={'status':'UNAVAILABLE','sourceRun':'49854733440'}
+          try:
+              _,receipt=get(root+'hybrid-forward-49854733440-1.json')
+              if receipt.get('schema')!='CVP_HYBRID_FORWARD_SMOKE_V1' or receipt.get('runId')!='49854733440' or receipt.get('mode')!='PAPER_ONLY' or receipt.get('realEUR')!=0:raise ValueError('FORWARD_IDENTITY')
+              forward={'status':receipt['status'],'sourceRun':receipt['runId'],'action':receipt.get('action'),'entryAt':receipt.get('entryAt'),'exitAt':receipt.get('exitAt'),'returns':receipt.get('returns',[]),'bookTimestampAvailable':receipt.get('bookTimestampAvailable',False)}
+          except Exception as e:forward['error']=err(e)
+          focus=previous.get('nextFocus')
+          if focus not in ('FEED_QUALITY','FORWARD_EVIDENCE','COST_AND_COVERAGE'):
+              focus=next_focus(prior_window,forward['status'])
+          if focus=='FEED_QUALITY':
+              reasons={}
+              for x in entries:
+                  for e in x.get('entryFailures',[]):
+                      key=e.get('stage','unknown')+':'+e.get('error','unknown')
+                      reasons[key]=reasons.get(key,0)+1
+              for x in exits:
+                  for e in x.get('errors',[]):reasons['exit:'+e]=reasons.get('exit:'+e,0)+1
+              task={'focus':focus,'executed':True,'validPairs':len(valid),'expectedPairs':len(entries),'reasons':reasons,'freshnessThresholdsUnchanged':True}
+          elif focus=='FORWARD_EVIDENCE':
+              task={'focus':focus,'executed':True,'receipt':forward,'certification':'EXPLORATORY_ONLY'}
+          else:
+              task={'focus':focus,'executed':True,'arms':row['summary']['arms'],'cashNotProfit':True,'hypotheticalCosts':True}
+          # Current-window quality may regress; never turn a best historical snapshot
+          # into a claim of present reliability. Economic certification is separate.
+          row['adaptiveAudit']={'protocol':'TECHNICAL_WORST_FIRST_V1','syntheticChecksPassed':checks,'window':window,'task':task,'nextFocus':next_focus(window,forward['status']),'forward':forward,'validPairsInWindow':sum(x['validPairs'] for x in window),'expectedPairsInWindow':3*len(window),'missedInWindow':sum(x['missed'] for x in window),'economicEtaSeconds':None,'economicEtaReason':'NO_CERTIFIED_ECONOMIC_PROGRESS','noPromotion':True}
+          print('CVP_ADAPTIVE_AUDIT',focus,'NEXT',row['adaptiveAudit']['nextFocus'],'CHECKS',checks)
           try:
               if len(encode(row))>350000:fail('SETTLEMENT_MANIFEST_OVERSIZE')
               put(p,row,frozen_sha)
@@ -338,6 +390,7 @@ jobs:
                   sha,s=get(ledger)
                   if not valid_state(s):fail('LEDGER_CHANGED')
                   s['poll']['hostedPaperBatch']={'runId':rid,'hop':int(hop),'evidence':p,'summary':row['summary'],'at':stamp(now()),'horizonSeconds':horizon}
+                  s['poll']['adaptiveAudit']={'protocol':row['adaptiveAudit']['protocol'],'hop':int(hop),'evidence':p,'lastFocus':focus,'nextFocus':row['adaptiveAudit']['nextFocus'],'validPairsInWindow':row['adaptiveAudit']['validPairsInWindow'],'expectedPairsInWindow':row['adaptiveAudit']['expectedPairsInWindow'],'economicEtaSeconds':None}
                   s['poll']['lastHeartbeat']=stamp(now())
                   put(ledger,s,sha)
                   break
