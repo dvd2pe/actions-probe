@@ -1,0 +1,84 @@
+name: Public multiscale conditional forecast
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-multiscale-conditional.yml']
+permissions:
+  contents: read
+concurrency:
+  group: public-multiscale-conditional
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate fixed regime models across intraday and swing horizons
+        run: |
+          python3 - <<'PY'
+          import json,time,urllib.request,statistics,math,collections
+          def data(coin,interval,ms):
+              end=int(time.time()*1000)//ms*ms-1
+              p=dict(type='candleSnapshot',req=dict(coin=coin,interval=interval,startTime=end+1-4800*ms,endTime=end))
+              req=urllib.request.Request('https://api.hyperliquid.xyz/info',data=json.dumps(p).encode(),headers={'Content-Type':'application/json'})
+              with urllib.request.urlopen(req,timeout=20) as r:v=json.load(r)
+              v=sorted({int(x['t']):x for x in v if int(x['T'])<=end}.values(),key=lambda x:int(x['t']))
+              assert len(v)>=1000 and all(int(b['t'])-int(a['t'])==ms for a,b in zip(v,v[1:]))
+              return v
+          def evaluate(v,mins,holds):
+              c=[float(x['c']) for x in v];o=[float(x['o']) for x in v];vol=[float(x['v']) for x in v];n=len(v)
+              ret=[0]+[c[i]/c[i-1]-1 for i in range(1,n)]
+              state={}
+              for i in range(30,n):
+                  fast=c[i]/c[i-3]-1; slow=c[i]/c[i-24]-1
+                  vm=statistics.median(vol[i-24:i]); activity=vol[i]>=1.5*vm
+                  noise=statistics.mean(abs(x) for x in ret[i-24:i])
+                  state[i]=(fast>0,slow>0,activity,abs(fast)>2*noise)
+              def stats(rs,cost):
+                  eq=peak=100.;dd=0;wins=0
+                  for r in rs:
+                      x=r-cost;eq*=1+x;peak=max(peak,eq);dd=max(dd,1-eq/peak);wins+=x>0
+                  return dict(n=len(rs),win=wins/len(rs) if rs else None,net=round(eq-100,5),realized_dd=round(dd*100,5))
+              for h in holds:
+                  t=int(.6*n);u=int(.8*n)
+                  train=list(range(30,t-h-2,h));val=list(range(t,u-h-2,h));test=list(range(u,n-h-2,h))
+                  def r(i):return o[i+2+h]/o[i+2]-1
+                  candidates=[]
+                  for fields in [(0,),(0,1),(0,2),(0,3),(0,1,2),(0,1,3)]:
+                      bins=collections.defaultdict(list)
+                      for i in train:bins[tuple(state[i][k] for k in fields)].append(r(i))
+                      def predict(i):
+                          a=bins.get(tuple(state[i][k] for k in fields),[])
+                          if len(a)<20:return 0
+                          p=(sum(x>0 for x in a)+1)/(len(a)+2)
+                          mean=statistics.mean(a)
+                          return 1 if p>=.55 and mean>.0039 else -1 if p<=.45 and mean<-.0039 else 0
+                      vr=[predict(i)*r(i) for i in val if predict(i)]
+                      m=stats(vr,.0039)
+                      if m['n']>=10 and m['net']>0 and m['realized_dd']<=10:
+                          candidates.append((m['net'],fields,bins,m))
+                  if not candidates:
+                      yield dict(hold_minutes=h*mins,train_windows=len(train),val_windows=len(val),test_windows=len(test),qualified=False,reason='no positive stressed validation with min10 trades')
+                      continue
+                  _,fields,bins,m=max(candidates,key=lambda x:x[0])
+                  rs=[]
+                  for i in test:
+                      a=bins.get(tuple(state[i][k] for k in fields),[])
+                      if len(a)<20:continue
+                      p=(sum(x>0 for x in a)+1)/(len(a)+2);mean=statistics.mean(a)
+                      d=1 if p>=.55 and mean>.0039 else -1 if p<=.45 and mean<-.0039 else 0
+                      if d:rs.append(d*r(i))
+                  yield dict(hold_minutes=h*mins,train_windows=len(train),val_windows=len(val),test_windows=len(test),qualified=True,fields=fields,validation=m,test=stats(rs,.0024),test_stress=stats(rs,.0039))
+          rows=[]
+          # Finite data, historical diagnostics only; no live orders or credentials.
+          for coin in ('BTC','ETH','SOL'):
+              for interval,mins,holds in [('1m',1,(5,15,30,60)),('5m',5,(3,6,12,24,48)),('15m',15,(4,8,16,32,96)),('1h',60,(4,8,24,72,168))]:
+                  v=data(coin,interval,mins*60000)
+                  for row in evaluate(v,mins,holds):
+                      row.update(coin=coin,interval=interval,candles=len(v))
+                      rows.append(row);print('SCALE_RESULT',json.dumps(row),flush=True)
+                  time.sleep(2)
+          q=[r for r in rows if r['qualified']]
+          p=[r for r in q if r['test_stress']['n']>=10 and r['test_stress']['net']>0]
+          print('SCALE_SUMMARY',json.dumps(dict(cases=len(rows),configurations=len(rows)*6,validation_qualified=len(q),historical_stress_positive=len(p),results=p,certified=0)),flush=True)
+          PY
