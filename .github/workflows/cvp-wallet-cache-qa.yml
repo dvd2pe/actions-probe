@@ -1,0 +1,52 @@
+name: CVP wallet cache isolated QA
+on:
+  push:
+    branches: [cvp-wallet-cache-qa]
+    paths: ['.github/workflows/cvp-wallet-cache-qa.yml']
+permissions:
+  contents: read
+jobs:
+  qa:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Test production cache functions with isolated mock storage
+        run: |
+          python3 - <<'PY'
+          import ast, json, hashlib, copy
+          from pathlib import Path
+          source=Path('.github/workflows/public-paper-recursion.yml').read_text()
+          script=source.split("          python3 - <<'PY'\n",1)[1].split("\n          PY",1)[0]
+          tree=ast.parse('\n'.join(line[10:] for line in script.splitlines()))
+          names={'encode','identity','save_wallet_parts'}
+          selected=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names]
+          assert {n.name for n in selected}==names
+          store={}; writes=[]; root='cvp-finance/evidence/recursive/'
+          def get(path): return store[path][0],copy.deepcopy(store[path][1])
+          def put(path,row):
+              blob=hashlib.sha1(json.dumps(row,sort_keys=True).encode()).hexdigest()
+              store[path]=(blob,copy.deepcopy(row));writes.append(path);return blob
+          env={'json':json,'hashlib':hashlib,'get':get,'put':put,'root':root,'p':root+'first.json','proof':{}}
+          exec(compile(ast.Module(body=selected,type_ignores=[]),'production-cache','exec'),env)
+          save=env['save_wallet_parts']
+          w={'wallet':'synthetic','status':'RAW_FILLS_AND_FUNDING_OBSERVED','userFillsByTime':[{'coin':'BTC','tid':1,'px':'1'}],'userFunding':[{'time':1,'hash':'test','delta':{'coin':'BTC','usdc':'1'}}]}
+          a=save([w]);assert len(writes)==2 and a[0]['incrementalAudit']['newShards']==2
+          print('PASS initial persistence')
+          env.update(proof={'winnerResearch':a},p=root+'second.json');writes.clear()
+          b=save([w]);assert len(writes)==0 and b[0]['incrementalAudit']['reusedShards']==2 and b[0]['incrementalAudit']['counts']['userFillsByTime']['notInPreviousCapture']==0
+          print('PASS identical cache reuse')
+          changed=copy.deepcopy(w);changed['userFillsByTime'].append({'coin':'BTC','tid':2,'px':'2'})
+          env.update(proof={'winnerResearch':b},p=root+'third.json');writes.clear()
+          c=save([changed]);assert len(writes)==1 and c[0]['incrementalAudit']['reusedShards']==1 and c[0]['incrementalAudit']['counts']['userFillsByTime']['notInPreviousCapture']==1
+          print('PASS incremental identity count')
+          invalid=copy.deepcopy(c);invalid[0]['parts'][0]['sha']='bad'
+          env.update(proof={'winnerResearch':invalid},p=root+'fourth.json');writes.clear()
+          d=save([changed]);assert len(writes)==2 and not d[0]['incrementalAudit']['comparableToPreviousCapture']
+          print('PASS invalid cache fail closed')
+          empty={'wallet':'synthetic','status':'RAW_FILLS_AND_FUNDING_OBSERVED','userFillsByTime':[],'userFunding':[]}
+          env.update(proof={'winnerResearch':d},p=root+'fifth.json');writes.clear()
+          e=save([empty]);assert not writes and e[0]['incrementalAudit']['counts']['userFillsByTime']['uniqueInCapture']==0
+          print('PASS empty capture')
+          print('CVP_CACHE_QA 5/5')
+          PY
