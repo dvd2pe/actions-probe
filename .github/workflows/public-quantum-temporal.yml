@@ -1,0 +1,175 @@
+name: CVP classical quantum temporal feature tournament
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-quantum-temporal.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        symbol: [BTCUSDT, ETHUSDT, SOLUSDT]
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      SYMBOL: ${{ matrix.symbol }}
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install numerical engine
+        run: |
+          python -m pip install --only-binary=:all: numpy==2.2.6 numba==0.61.2 scikit-learn==1.6.1
+      - name: Compare exact four-qubit circuit, temporal circuit, and matched classical features
+        run: |
+          python - <<'PY'
+          import csv,datetime as dt,hashlib,io,itertools,json,os,time,urllib.request,zipfile
+          import numpy as np
+          from numba import njit
+          S=os.environ['SYMBOL']
+          def log(tag,v):print(tag,json.dumps(v,allow_nan=False),flush=True)
+          def fetch(url):
+              with urllib.request.urlopen(url,timeout=30) as r:return r.read(64*1024*1024+1)
+          def archive(period,stamp,start,days):
+              name=f'{S}-1m-{stamp}.zip'
+              url=f'https://data.binance.vision/data/spot/{period}/klines/{S}/1m/{name}'
+              raw=fetch(url);assert len(raw)<=64*1024*1024
+              digest=hashlib.sha256(raw).hexdigest();assert digest==fetch(url+'.CHECKSUM').decode().split()[0].lower()
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  assert len(z.namelist())==1
+                  with z.open(z.namelist()[0]) as f:
+                      rows=[(int(x[0])//1000 if int(x[0])>10**14 else int(x[0]),*map(float,x[1:6]),float(x[8]),float(x[9])) for x in csv.reader(io.TextIOWrapper(f)) if x and x[0].isdigit()]
+              a=np.asarray(rows,dtype=np.float64)
+              assert len(a)==days*1440
+              assert a[0,0]==int(dt.datetime.combine(start,dt.time(),tzinfo=dt.timezone.utc).timestamp()*1000)
+              assert np.all(np.diff(a[:,0])==60000)
+              return a,digest
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.metrics import brier_score_loss,log_loss
+          from concurrent.futures import ThreadPoolExecutor
+          # Complete 2025 through Nov 2026, plus fixed latest completed December days.
+          jobs=[]
+          for year in (2025,2026):
+              for month in range(1,13 if year==2025 else 12):
+                  d=dt.date(year,month,1); end=dt.date(year+(month==12),month%12+1,1)
+                  jobs.append(('monthly',f'{year}-{month:02d}',d,(end-d).days))
+          for day in range(1,16):
+              d=dt.date(2026,12,day);jobs.append(('daily',d.isoformat(),d,1))
+          def load(j):
+              a,sha=archive(*j);return a,(j[1],sha)
+          with ThreadPoolExecutor(max_workers=3) as pool:
+              result=list(pool.map(load,jobs))
+          digests=dict(x[1] for x in result)
+          a=np.concatenate([x[0] for x in result]);del result
+          ts=a[:,0].astype(np.int64)
+          o,h,l,c,v,trades,buy=[np.ascontiguousarray(a[:,i]) for i in range(1,8)]
+          assert np.all(np.isfinite(a)) and np.all(np.diff(ts)==60000) and np.all(l>0) and np.all(l<=np.minimum(o,c)) and np.all(h>=np.maximum(o,c))
+          assert np.all(v>=0) and np.all(buy>=0) and np.all(buy<=v+1e-8)
+          n=len(c)
+          def ixdate(y,m,d):return int(np.searchsorted(ts,int(dt.datetime(y,m,d,tzinfo=dt.timezone.utc).timestamp()*1000)))
+          nov=ixdate(2026,11,1);dec=ixdate(2026,12,1);locked=ixdate(2026,12,8)
+          log('HYBRID_DATA',{'symbol':S,'minutes':n,'firstUtc':dt.datetime.fromtimestamp(ts[0]/1000,dt.timezone.utc).isoformat(),'lastUtc':dt.datetime.fromtimestamp(ts[-1]/1000,dt.timezone.utc).isoformat(),'archiveHashes':digests,'nov':nov,'dec':dec,'locked':locked})
+          def roll(x,k):
+              z=np.concatenate(([0.],np.cumsum(x)));out=np.zeros(n);out[k-1:]=z[k:]-z[:-k];return out
+          ret=np.log(c/o)
+          cols=[]
+          for k in (3,5,15,30,60,240):
+              mom=np.zeros(n);mom[k:]=np.log(c[k:]/c[:-k])
+              total=roll(v,k);bv=roll(buy,k)
+              imb=np.divide(2*bv-total,total,out=np.zeros(n),where=total>0)
+              vol=np.sqrt(np.maximum(roll(ret*ret,k)/k,0))
+              cols.extend([mom,imb,vol,np.log1p(roll(trades,k)/k)])
+          hour=(ts//60000)%1440;phase=hour*2*np.pi/1440
+          cols.extend([np.sin(phase),np.cos(phase)])
+          X=np.column_stack(cols).astype(np.float32);del cols
+          assert np.all(np.isfinite(X))
+          from sklearn.linear_model import Ridge
+          from sklearn.kernel_approximation import RBFSampler
+          import time
+          # Fixed simulation design, no physical quantum hardware or quantum speedup claim.
+          # 4 qubits, exact statevectors, two layers of RY/RZ plus CNOT ring.
+          # Reused December holdout is diagnostic, NOT independent certification.
+          dim=16
+          bits=np.arange(dim)
+          def evolve(z,temporal=None):
+              z=np.asarray(z,dtype=np.float64)
+              st=np.zeros((len(z),dim),dtype=np.complex128);st[:,0]=1
+              def ry(q,theta):
+                  a=bits[(bits&(1<<q))==0];b=a|(1<<q)
+                  u=st[:,a].copy();v=st[:,b].copy()
+                  co=np.cos(theta/2)[:,None];si=np.sin(theta/2)[:,None]
+                  st[:,a]=co*u-si*v;st[:,b]=si*u+co*v
+              def rz(q,theta):
+                  sign=1-2*((bits>>q)&1)
+                  st[:]*=np.exp(-.5j*theta[:,None]*sign)
+              def ring():
+                  for q in range(4):
+                      target=(q+1)%4
+                      perm=bits^(((bits>>q)&1)<<target)
+                      st[:]=st[:,perm]
+              for x in ([temporal,z] if temporal is not None else [z,z]):
+                  for q in range(4):
+                      ry(q,x[:,q]);rz(q,x[:,q+4])
+                  ring()
+              assert np.allclose(np.sum(np.abs(st)**2,axis=1),1.,atol=1e-10)
+              prob=np.abs(st)**2
+              # Pauli-Z strings, plus amplitudes in an explicit classical readout.
+              masks=np.array([1,2,4,8,3,6,12,9,5,10,15])
+              parity=np.array([[(-1)**int(int(b&m).bit_count()) for b in bits] for m in masks])
+              return np.column_stack((prob@parity.T,st.real,st.imag)).astype(np.float32)
+          test0=np.zeros((2,8));check=evolve(test0)
+          assert np.allclose(check[0,:11],1.) and np.allclose(check[0,11],1.)
+          assert np.allclose(check,evolve(test0))
+          assert not np.allclose(evolve(np.ones((1,8))),check[:1])
+          log('QUANTUM_CHECKS',{'symbol':S,'passed':3,'qubits':4,'statevectorDimension':16,'physicalHardware':False})
+          primary=.001
+          @njit
+          def paper(idx,prob,threshold,hold,cost):
+              count=win=0;eq=peak=1.;dd=total=0.;last=-1
+              for k in range(len(idx)):
+                  i=idx[k];e=i+2;j=e+hold
+                  if prob[k]<threshold or e<=last:continue
+                  r=o[j]/o[e]*(1-cost)-1
+                  count+=1;win+=r>0;eq*=1+r;peak=max(peak,eq);dd=max(dd,1-eq/peak);total+=r;last=j
+              return count,win,eq-1,dd,total
+          def fmt(m):
+              k,w,net,dd,total=m
+              return {'n':int(k),'win':float(w/k) if k else None,'netPct':float(net*100),'closedTradeDdPct':float(dd*100),'meanBps':float(total/k*10000) if k else None}
+          # Identical samples for all arms; historical+recent, fixed training-only scaler.
+          # Compact 8 market inputs (momentum and imbalance at 3, 5, 15, 30 min).
+          cols=[0,1,4,5,8,9,12,13]
+          for hold in (5,15,30):
+              def split(lo,hi,stride):return np.arange(max(lo,300),hi-hold-2,stride,dtype=np.int64)
+              train=np.concatenate((split(300,nov,30),split(nov,dec,2)))
+              val=split(dec,locked,1);test=split(locked,n,1)
+              ix=np.concatenate((train,val,test));a=len(train);b=a+len(val)
+              scaler=StandardScaler().fit(X[train][:,cols])
+              current=scaler.transform(X[ix][:,cols]);lag=scaler.transform(X[ix-5][:,cols])
+              cur=np.pi*np.tanh(current);past=np.pi*np.tanh(lag)
+              t0=time.perf_counter()
+              q=evolve(cur);qt=evolve(cur,past)
+              qsec=time.perf_counter()-t0
+              rff=RBFSampler(gamma=.2,n_components=q.shape[1],random_state=0).fit(current[:a])
+              rfft=RBFSampler(gamma=.2,n_components=qt.shape[1],random_state=0).fit(np.column_stack((current[:a],lag[:a])))
+              def y(i):return (o[i+2+hold]/o[i+2]*(1-primary)-1>0).astype(np.int8)
+              yt,yv,ye=y(train),y(val),y(test);prior=float(yt.mean())
+              log('QUANTUM_BASELINE',{'symbol':S,'hold':hold,'brier':float(np.mean((ye-prior)**2)),'quantumFeatureSeconds':qsec,'trainN':a})
+              arms={'classical_linear':current,'classical_rff':rff.transform(current),'classical_temporal_rff':rfft.transform(np.column_stack((current,lag))),'quantum_circuit':q,'quantum_temporal_circuit':qt,'hybrid':np.column_stack((current,qt))}
+              for name,F in arms.items():
+                  start=time.perf_counter()
+                  scale=StandardScaler().fit(F[:a]);tr=scale.transform(F[:a]);va=scale.transform(F[a:b]);te=scale.transform(F[b:])
+                  model=LogisticRegression(C=.1,max_iter=150,random_state=0).fit(tr,yt)
+                  vp=model.predict_proba(va)[:,1];tp=model.predict_proba(te)[:,1]
+                  qualified=[]
+                  for threshold in (.5,.55,.6,.65,.7,.75,.8):
+                      m=paper(val,vp,threshold,hold,primary)
+                      if m[0]>=15 and m[2]>0 and m[3]<=.10 and m[4]>0:qualified.append((m[4]/m[0],threshold,m))
+                  chosen=max(qualified,key=lambda x:(x[0],-x[1])) if qualified else None
+                  log('QUANTUM_RESULT',{'symbol':S,'hold':hold,'arm':name,'featureDimension':F.shape[1],'fitSeconds':time.perf_counter()-start,'testBrier':float(np.mean((ye-tp)**2)),'qualified':len(qualified),'threshold':chosen[1] if chosen else None,'validation':fmt(chosen[2]) if chosen else None,'diagnosticTest':{str(cost):fmt(paper(test,tp,chosen[1],hold,cost)) for cost in (.0004,.001,.0024,.0039)} if chosen else None,'certified':False})
+          log('QUANTUM_DONE',{'symbol':S,'fits':18,'physicalHardware':False,'certified':0})
+          PY
