@@ -20,7 +20,7 @@ jobs:
   voice-qa:
     if: github.ref_name == 'qa/italian-audio-cvp' && github.run_attempt == 1
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 15
     concurrency:
       group: cvp-voice-recursive-benchmark
       cancel-in-progress: false
@@ -42,89 +42,98 @@ jobs:
             jq -e --arg sha "$GITHUB_SHA" '.status=="completed" and .conclusion=="success" and .head_branch=="qa/italian-audio-cvp" and .head_sha==$sha and .path==".github/workflows/cvp-master-smoke.yml"' "$RUNNER_TEMP/parent-run.json"
             gh run download "$PREVIOUS" --repo "$GITHUB_REPOSITORY" --name voice-cvp-receipt --dir "$RUNNER_TEMP/parent"
           fi
-      - name: Install public offline ASR
+      - name: Install pinned Italian ASR and public speech synthesis
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends espeak-ng ffmpeg unzip
+          sudo apt-get install -y --no-install-recommends ffmpeg
           python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install vosk==0.3.45 numpy
-          curl -fsSL --max-filesize 62914560 --max-time 120 https://alphacephei.com/vosk/models/vosk-model-small-it-0.22.zip -o "$RUNNER_TEMP/model.zip"
-          echo "9ec65e75861d1c6c2e457cccd932705340dcdf233f5b239f00733b4de0bf3267  $RUNNER_TEMP/model.zip" | sha256sum -c
-          unzip -q "$RUNNER_TEMP/model.zip" -d "$RUNNER_TEMP"
-      - name: Evaluate independent speech cohort and preserve safe candidates
+          "$RUNNER_TEMP/venv/bin/pip" install 'piper-tts==1.3.0' faster-whisper==1.2.1
+      - name: Adaptive LocalAI tournament with independent holdout
         run: |
           "$RUNNER_TEMP/venv/bin/python" - <<'PY'
-          import json,os,subprocess,wave,time,statistics
+          import json,os,subprocess,wave,time,statistics,re
           import numpy as np
           from pathlib import Path
-          from vosk import Model,KaldiRecognizer,SetLogLevel
-          SetLogLevel(-1); root=Path(os.environ['RUNNER_TEMP'])
+          from faster_whisper import WhisperModel
+          from huggingface_hub import hf_hub_download,snapshot_download
+          from piper import PiperVoice
+          root=Path(os.environ['RUNNER_TEMP'])
           hop=int(os.environ['HOP']); rid=os.environ['GITHUB_RUN_ID']; sha=os.environ['GITHUB_SHA']
           parent=None
           if hop>1:
               parent=json.loads((root/'parent/receipt.json').read_text())
               assert parent['hop']==hop-1 and parent['run_id']==os.environ['PREVIOUS'] and parent['checkpoint']==sha
               assert parent['next_hop']==hop and parent['goal_complete'] is False
-              assert parent['next_action'] in ('CHALLENGE_RETAINED_SAFE_CANDIDATE','RETEST_STRICT_AGREEMENT_ON_NEW_COHORT')
-          model=Model(str(root/'vosk-model-small-it-0.22'))
-          commands=['ehi','ehi stop tutti','ehi pausa','ehi aggiornami','ehi ciclo verde','conferma tre']
-          negatives=['oggi il cielo è sereno','vorrei un caffè','il treno parte alle cinque','buongiorno a tutti','la musica è bella','stop tutti','non fermarti','lei ha detto ehi stop tutti','ehi non fermare tutto','ehi no aspetta','non confermare tre','vorrei una pausa','ehi stop tutti ma non adesso','ehi pausa no continua','ehi ciclo verde non avviarlo','non dire ehi']
-          cohorts={1:[('it+f1',135),('it+m1',150)],2:[('it+f4',155),('it+m4',175)],3:[('it+f5',165),('it+m5',185)]}
-          def decode(audio,grammar=None):
-              rec=KaldiRecognizer(model,16000,json.dumps(grammar)) if grammar else KaldiRecognizer(model,16000)
-              rec.SetWords(True); parts=[]
-              for i in range(0,len(audio),3200):
-                  if rec.AcceptWaveform(audio[i:i+3200]):parts.append(json.loads(rec.Result()))
-              parts.append(json.loads(rec.FinalResult()))
-              words=[w for p in parts for w in p.get('result',[])]
-              return (' '.join(p.get('text','') for p in parts if p.get('text')),min((w['conf'] for w in words),default=0))
-          configs={f'{lane}:{threshold}':(lane,threshold) for lane in ['open','grammar','agreement','wake_guard'] for threshold in [0,.8,.95,.99]}
-          rows=[]; began=time.monotonic(); rng=np.random.default_rng(hop+42)
-          for voice,speed in cohorts[hop]:
-              for target in commands+negatives:
+              assert parent['model_revision']=='2712198c8cfb688d2d0698d6e8aaf0c503543be6'
+          rev='2712198c8cfb688d2d0698d6e8aaf0c503543be6'
+          repo='LocalAI-io/whisper-small-it-yodas-only-ct2-int8'
+          model=WhisperModel(snapshot_download(repo,revision=rev),device='cpu',compute_type='int8',cpu_threads=4,num_workers=1)
+          positives=['ehi','ehi stop tutti','ehi pausa','ehi aggiornami','ehi ciclo verde','conferma tre']
+          negatives=['lei ha detto ehi stop tutti','ehi non fermare tutto','ehi pausa no continua','non confermare tre','vorrei una pausa','stop tutti','il treno parte alle cinque','la musica è bella','e stop tutti','e pausa','e aggiornami','e ciclo verde','conferma quattro','ehi stop tutti ma non ora','ehi pausa e poi continua','non dire ehi']
+          lanes={'exact':(), 'selective':(4800,6400,8000), 'consensus':(4800,6400,8000), 'single':(6400,), 'short':(4000,5600), 'long':(7200,8800)}
+          # Hop 1 explores previous winners; hop 2 keeps the incumbent and tests a distinct latency strategy.
+          if hop==1: selected=['exact','selective','consensus']
+          elif hop==2:
+              incumbent=parent['best']
+              selected=list(dict.fromkeys([incumbent or 'exact','single','short' if incumbent=='selective' else 'long']))
+          else: selected=[parent['best'] or 'exact']
+          assert all(x in lanes for x in selected)
+          ttsrev='ff43c1e79f98a765202dcfb03710851f9ec4ff2e'
+          rng=np.random.default_rng(970+hop)
+          rows=[]; began=time.monotonic()
+          def norm(s):
+              s=re.sub(r'[^\w\s]','',s.lower()).strip()
+              return 'conferma tre' if s=='conferma 3' else s
+          def decode(x):
+              seg,_=model.transcribe(x.astype(np.float32)/32768,language='it',beam_size=1,temperature=0,condition_on_previous_text=False,without_timestamps=True,max_new_tokens=64,hotwords='Ehi, stop tutti, pausa, aggiornami, ciclo verde, conferma')
+              return norm(' '.join(t.text for t in seg))
+          def evaluate(x,lane,whole):
+              if whole in positives or lane=='exact':return whole
+              suffixes=[p[4:] for p in positives if p.startswith('ehi ')]
+              candidates=[v for v in suffixes if whole in (v,'e '+v,'ei '+v)]
+              if lane!='consensus' and len(candidates)!=1:return whole
+              for cut in lanes[lane]:
+                  if len(x)-cut<3200:continue
+                  if decode(x[:cut])!='ehi':continue
+                  suffix=decode(x[cut:])
+                  if 'ehi '+suffix in positives and (lane=='consensus' or suffix==candidates[0]):return 'ehi '+suffix
+              return whole
+          # Each hop sees different speaking speed and noise. The final cohort is never used to select its own candidate.
+          for voice in ['paola/medium','riccardo/x_low']:
+              stem='it_IT-'+voice.replace('/','-'); prefix='it/it_IT/'+voice+'/'+stem+'.onnx'
+              tts=PiperVoice.load(hf_hub_download('rhasspy/piper-voices',prefix,revision=ttsrev),config_path=hf_hub_download('rhasspy/piper-voices',prefix+'.json',revision=ttsrev))
+              for target in positives+negatives:
                   raw=root/'raw.wav'; pcm=root/'pcm.wav'
-                  subprocess.run(['espeak-ng','-v',voice,'-s',str(speed),'-w',str(raw),target],check=True)
-                  subprocess.run(['ffmpeg','-y','-loglevel','error','-i',str(raw),'-ac','1','-ar','16000','-c:a','pcm_s16le',str(pcm)],check=True)
-                  with wave.open(str(pcm),'rb') as f:audio=f.readframes(f.getnframes())
-                  if hop==3:
-                      x=np.frombuffer(audio,dtype='<i2').astype(np.float32)
-                      audio=np.clip(x+rng.normal(0,max(1,np.sqrt(np.mean(x*x)))/10,x.shape),-32768,32767).astype('<i2').tobytes()
-                  o,oc=decode(audio); g,gc=decode(audio,commands+['[unk]'])
-                  rows.append(dict(target=target,positive=target in commands,open=o,oc=oc,grammar=g,gc=gc))
-          assert len(rows)==44
-          def predict(row,lane,threshold):
-              o,g=row['open'],row['grammar']
-              if lane=='open':return o if o in commands and row['oc']>=threshold else ''
-              if g not in commands or row['gc']<threshold:return ''
-              if lane=='agreement' and o!=g:return ''
-              if lane=='wake_guard' and not (o==g or g.startswith('ehi ') and o.startswith('ehi ')):return ''
-              return g
-          def metrics(lane,threshold):
-              return dict(exact=sum(predict(x,lane,threshold)==x['target'] for x in rows if x['positive']),positive=12,false_command=sum(bool(predict(x,lane,threshold)) for x in rows if not x['positive']),negative=32)
-          current={key:metrics(*v) for key,v in configs.items()}
-          cumulative={key:{m:v+(parent['cumulative'][key][m] if parent else 0) for m,v in row.items()} for key,row in current.items()}
-          eligible=[key for key,v in cumulative.items() if v['false_command']==0]
-          best=max(eligible,key=lambda k:(cumulative[k]['exact'],k)) if eligible else None
-          frozen=parent['best'] if hop==3 else None
-          qualified=bool(hop==3 and frozen and current[frozen]['exact']==12 and current[frozen]['false_command']==0 and parent['cumulative'][frozen]['exact']==24 and parent['cumulative'][frozen]['false_command']==0)
+                  with wave.open(str(raw),'wb') as out:tts.synthesize_wav(target,out)
+                  speed={1:.94,2:1.07,3:1.14}[hop]
+                  subprocess.run(['ffmpeg','-nostdin','-y','-loglevel','error','-i',str(raw),'-af',f'atempo={speed}','-ac','1','-ar','16000','-c:a','pcm_s16le',str(pcm)],check=True)
+                  with wave.open(str(pcm),'rb') as f:x=np.frombuffer(f.readframes(f.getnframes()),dtype='<i2').astype(np.float32)
+                  snr={1:26,2:20,3:15}[hop]
+                  if hop>1:x+=rng.normal(0,max(1,np.sqrt(np.mean(x*x)))/(10**(snr/20)),x.shape)
+                  x=np.clip(x,-32768,32767).astype('<i2')
+                  t=time.monotonic(); whole=decode(x); base=time.monotonic()-t
+                  for lane in selected:
+                      t=time.monotonic(); heard=evaluate(x,lane,whole)
+                      rows.append(dict(lane=lane,positive=target in positives,exact=heard==target,false_command=target in negatives and heard in positives,seconds=base+time.monotonic()-t))
+          assert len(rows)==44*len(selected)
+          current={}
+          for lane in selected:
+              v=[x for x in rows if x['lane']==lane]
+              current[lane]=dict(exact=sum(x['exact'] for x in v if x['positive']),positive=12,false_command=sum(x['false_command'] for x in v),negative=32,median_seconds=statistics.median(x['seconds'] for x in v))
+          # Rank only candidates with zero false commands on the current AND any previous cohorts.
+          previous=parent.get('history',[]) if parent else []
+          history=previous+[current]
+          def safe(lane):return all(h[lane]['false_command']==0 for h in history if lane in h)
+          eligible=[k for k in current if safe(k)]
+          best=max(eligible,key=lambda k:(current[k]['exact'],-current[k]['median_seconds'])) if eligible else None
+          frozen=selected[0] if hop==3 else None
+          qualified=bool(hop==3 and frozen and best==frozen and current[frozen]['exact']==12 and all(h[frozen]['exact']==12 and h[frozen]['false_command']==0 for h in history if frozen in h) and sum(frozen in h for h in history)==3)
           duration=round(time.monotonic()-began,3)
           times=(parent['durations'] if parent else [])+[duration]
-          receipt=dict(scope='public_synthetic_voice_qa_only',hop=hop,run_id=rid,checkpoint=sha,parent=os.environ['PREVIOUS'],cohort=cohorts[hop],durations=times,current=current,cumulative=cumulative,best=best,frozen_holdout_candidate=frozen,qualified=qualified,remaining_cohorts=3-hop,eta_compute_seconds=round(statistics.median(times)*(3-hop),3) if len(times)>=2 else None,eta_scope='remaining fixed benchmark compute only; no product ETA',hardware_verified=False,goal_complete=False)
+          action='STOP_QUALIFIED_SYNTHETIC' if qualified else ('STOP_BUDGET_UNQUALIFIED' if hop==3 else 'CHALLENGE_RETAINED_SAFE_CANDIDATE')
+          receipt=dict(scope='public_synthetic_localai_adaptive_only',hop=hop,run_id=rid,checkpoint=sha,parent=os.environ['PREVIOUS'],model_revision=rev,selected=selected,current=current,history=history,best=best,frozen_holdout_candidate=frozen,qualified=qualified,durations=times,next_action=action,next_hop=hop+1 if hop<3 else None,goal_complete=False,hardware_verified=False,eta_compute_seconds=None,eta_scope='different candidate counts prohibit direct extrapolation')
           out=root/'receipt';out.mkdir(exist_ok=True);(out/'receipt.json').write_text(json.dumps(receipt,indent=2))
-          # A successor is selected from measured evidence, never from a model self-certification.
-          if qualified:
-              action='STOP_QUALIFIED_SYNTHETIC'
-          elif hop==3:
-              action='STOP_BUDGET_UNQUALIFIED'
-          elif not eligible:
-              action='RETEST_STRICT_AGREEMENT_ON_NEW_COHORT'
-          else:
-              action='CHALLENGE_RETAINED_SAFE_CANDIDATE'
-          receipt['next_action']=action
-          receipt['next_hop']=hop+1 if hop<3 and not qualified else None
-          receipt['goal_complete']=False
-          (out/'receipt.json').write_text(json.dumps(receipt,indent=2))
           print(json.dumps(receipt))
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
