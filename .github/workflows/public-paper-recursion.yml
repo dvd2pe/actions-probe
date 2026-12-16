@@ -1,4 +1,4 @@
-name: Bounded public-market paper research
+name: CVP recursive public-market paper research
 on:
   push:
     branches: [public-feed-recursion-test]
@@ -6,13 +6,12 @@ on:
   workflow_dispatch:
     inputs:
       hop:
-        description: Bounded research iteration
+        description: Research iteration number
         required: true
         default: '1'
-        type: choice
-        options: ['1','2','3','4','5','6']
+        type: string
       parent:
-        description: First run ID, required for hop two
+        description: Previous settled run ID, required after hop one
         required: false
         type: string
 permissions:
@@ -38,7 +37,7 @@ jobs:
           BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
         run: |
           python3 - <<'PY'
-          import os, sys, json, re, time, math, base64, datetime, urllib.request, urllib.parse, urllib.error, email.utils, concurrent.futures
+          import os, sys, json, re, time, math, base64, datetime, hashlib, urllib.request, urllib.parse, urllib.error, email.utils, concurrent.futures
           def fail(code):
               print(code); sys.exit(1)
           def now(): return int(time.time()*1000)
@@ -70,8 +69,8 @@ jobs:
           def stopped(s):
               return s.get('overall') in ('STOP','DONE') or all(g.get('status')=='GREEN' for g in s['gates'])
           hop=os.environ['HOP']; rid=os.environ['GITHUB_RUN_ID']; attempt=os.environ['GITHUB_RUN_ATTEMPT']; parent=os.environ['PARENT']
-          if hop not in ('1','2','3','4','5','6') or (hop!='1' and (not re.fullmatch(r'[0-9]+',parent) or parent==rid)):fail('HOP_INVALID')
-          horizon=[60,300,900,60,300,900][int(hop)-1]
+          if not re.fullmatch(r'[1-9][0-9]{0,8}',hop) or (hop!='1' and (not re.fullmatch(r'[0-9]+',parent) or parent==rid)):fail('HOP_INVALID')
+          horizon=[60,300,900][(int(hop)-1)%3]
           root=ledger.rsplit('/',1)[0]+'/evidence/recursive/'
           p=root+'hosted-paper-'+rid+'-'+attempt+'.json'
           try:
@@ -183,29 +182,67 @@ jobs:
               return {'pair':x['pair'],'deadline':d,'exit':book,'errors':errors,'outcomes':outcomes}
           with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex: exits=list(ex.map(settle,valid))
           winner_results=[f.result() for f in winner_futures];pool.shutdown()
-          row['winnerResearch']=winner_results
+          # Keep each raw wallet shard below the Contents API inline content limit.
+          # The settled manifest stays small; never emit private data to public logs.
+          def encode(x):return (json.dumps(x,indent=2)+'\n').encode()
+          def save_wallet_parts(results):
+              manifests=[]
+              for wi,w in enumerate(results):
+                  meta={k:v for k,v in w.items() if k not in ('userFillsByTime','userFunding')}
+                  meta['parts']=[]
+                  for kind in ('userFillsByTime','userFunding'):
+                      items=w.get(kind,[])
+                      if not isinstance(items,list):raise ValueError('WALLET_INVALID')
+                      chunk=[]; chunks=[]
+                      for item in items:
+                          candidate=chunk+[item]
+                          if len(encode(candidate))>350000:
+                              if not chunk:raise ValueError('WALLET_ITEM_OVERSIZE')
+                              chunks.append(chunk);chunk=[item]
+                          else:chunk=candidate
+                      if chunk:chunks.append(chunk)
+                      for ci,part in enumerate(chunks):
+                          if len(encode(part))>350000:raise ValueError('WALLET_PART_OVERSIZE')
+                          record={'kind':kind,'walletIndex':wi,'chunk':ci,'items':part}
+                          name=p[:-5]+f'-wallet-{wi}-{kind}-{ci}.json'
+                          part_sha=put(name,record)
+                          meta['parts'].append({'path':name,'sha':part_sha,'sha256':hashlib.sha256(encode(record)).hexdigest(),'count':len(part),'kind':kind})
+                      meta[kind+'Count']=len(items)
+                  manifests.append(meta)
+              return manifests
+          try: row['winnerResearch']=save_wallet_parts(winner_results)
+          except Exception as e:fail('WALLET_SHARD_PERSISTENCE_FAILED_'+err(e))
           rows=[o for x in exits for o in x['outcomes']]
           closed=[x for x in rows if x['status']=='MODELED_CLOSE']
           row.update(status='SETTLED',settledAt=now(),exits=exits,summary={'validPairs':len(valid),'closed':len(closed),'positive':sum(x['pnlEUR']>0 for x in closed),'missed':sum(x['status']=='MISSED_TIMELY_EXIT' for x in rows),'certified':0,'walletQueriesSucceeded':sum(w.get('status')=='RAW_FILLS_AND_FUNDING_OBSERVED' for w in winner_results),'walletSlots':len(wallets),'challengerSlots':4})
           try:
+              if len(encode(row))>350000:fail('SETTLEMENT_MANIFEST_OVERSIZE')
               put(p,row,frozen_sha)
-              sha,s=get(ledger)
-              if not valid_state(s):fail('LEDGER_CHANGED')
-              s['poll']['hostedPaperBatch']={'runId':rid,'hop':int(hop),'evidence':p,'summary':row['summary'],'at':stamp(now()),'horizonSeconds':horizon}
-              s['poll']['lastHeartbeat']=stamp(now())
-              put(ledger,s,sha)
-          except Exception:fail('SETTLEMENT_PERSISTENCE_FAILED')
+          except Exception as e:fail('SETTLEMENT_EVIDENCE_FAILED_'+err(e))
+          for retry in range(5):
+              try:
+                  sha,s=get(ledger)
+                  if not valid_state(s):fail('LEDGER_CHANGED')
+                  s['poll']['hostedPaperBatch']={'runId':rid,'hop':int(hop),'evidence':p,'summary':row['summary'],'at':stamp(now()),'horizonSeconds':horizon}
+                  s['poll']['lastHeartbeat']=stamp(now())
+                  put(ledger,s,sha)
+                  break
+              except Exception as e:
+                  if retry==4:fail('SETTLEMENT_LEDGER_FAILED_'+err(e))
+                  time.sleep(2**retry)
           print('PAPER_BATCH_SETTLED_PRIVATE')
           print('VALID_PUBLIC_PAIRS',len(valid),'MODELED_CLOSES',len(closed))
-          if not stopped(s) and int(hop)<6:
+          if not stopped(s):
+              if not valid:time.sleep(60)
               with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('successor=yes\nnext_hop='+str(int(hop)+1)+'\n')
-          if hop=='6':print('BOUNDED_RESEARCH_COMPLETE')
+          else:print('CVP_STOP_GATE')
           PY
-      - name: Dispatch bounded next batch
+      - name: Dispatch recursive next batch
         if: success() && steps.paper.outputs.successor == 'yes'
         env:
           GH_TOKEN: ${{ github.token }}
           NEXT_HOP: ${{ steps.paper.outputs.next_hop }}
         run: |
+          set -euo pipefail
           gh workflow run public-paper-recursion.yml --repo "$GITHUB_REPOSITORY" --ref public-feed-recursion-test -f hop="$NEXT_HOP" -f parent="$GITHUB_RUN_ID"
           echo PAPER_SUCCESSOR_DISPATCHED
