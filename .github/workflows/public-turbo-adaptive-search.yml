@@ -1,0 +1,190 @@
+name: CVP Turbo adaptive search and columnar cache
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-turbo-adaptive-search.yml']
+permissions:
+  contents: read
+concurrency:
+  group: public-turbo-adaptive-search
+  cancel-in-progress: false
+jobs:
+  screen:
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        symbol: [BTCUSDT, ETHUSDT]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SYMBOL: ${{ matrix.symbol }}
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install compiled numerical engine
+        run: |
+          python3 -m venv /tmp/cvp
+          /tmp/cvp/bin/pip install --only-binary=:all: --disable-pip-version-check 'numpy==2.2.6' 'numba==0.61.2' 'optuna==4.4.0' 'polars==1.31.0'
+      - name: Benchmark identical kernels and screen original strategies
+        run: |
+          /tmp/cvp/bin/python - <<'PY'
+          import calendar,csv,datetime,hashlib,io,itertools,json,os,time,urllib.request,zipfile,statistics
+          import numpy as np
+          from numba import njit
+          import optuna,polars as pl
+          optuna.logging.set_verbosity(optuna.logging.WARNING)
+          S=os.environ['SYMBOL']
+          def log(k,v):print(k,json.dumps(v),flush=True)
+          def fetch(url):
+              with urllib.request.urlopen(url,timeout=40) as r:return r.read(64*1024*1024+1)
+          today=datetime.datetime.now(datetime.timezone.utc);rows=[]
+          t0=time.perf_counter()
+          for k in range(6,0,-1):
+              y,m=divmod(today.year*12+today.month-1-k,12);m+=1
+              fn=f'{S}-1m-{y:04d}-{m:02d}.zip'
+              url=f'https://data.binance.vision/data/spot/monthly/klines/{S}/1m/{fn}'
+              raw=fetch(url);assert len(raw)<=64*1024*1024
+              assert hashlib.sha256(raw).hexdigest()==fetch(url+'.CHECKSUM').decode().split()[0].lower()
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  assert len(z.namelist())==1
+                  with z.open(z.namelist()[0]) as f:
+                      month=[]
+                      for x in csv.reader(io.TextIOWrapper(f)):
+                          if not x or not x[0].isdigit():continue
+                          t=int(x[0]);t=t//1000 if t>10**14 else t
+                          month.append((t,*map(float,x[1:6])))
+              assert len(month)==calendar.monthrange(y,m)[1]*1440
+              assert month[0][0]==int(datetime.datetime(y,m,1,tzinfo=datetime.timezone.utc).timestamp()*1000)
+              rows.extend(month)
+          a=np.asarray(rows,dtype=np.float64);del rows
+          ts=a[:,0].astype(np.int64);o,h,l,c,v=[np.ascontiguousarray(a[:,i]) for i in range(1,6)]
+          assert np.all(np.diff(ts)==60000) and np.all(l>0) and np.all(l<=np.minimum(o,c)) and np.all(h>=np.maximum(o,c))
+          n=len(c);t=int(.30*n);u=int(.40*n)
+          cache='/tmp/cvp-history.parquet';start_cache=time.perf_counter()
+          pl.DataFrame({'ts':ts,'o':o,'h':h,'l':l,'c':c,'v':v}).write_parquet(cache,compression='zstd')
+          cached=pl.read_parquet(cache)
+          assert all(np.array_equal(cached[k].to_numpy(),x) for k,x in zip(('ts','o','h','l','c','v'),(ts,o,h,l,c,v)))
+          log('ADAPTIVE_CACHE',dict(rows=n,bytes=os.path.getsize(cache),roundtrip_s=time.perf_counter()-start_cache,parity=True))
+          log('TURBO_HISTORY',dict(symbol=S,candles=n,days=n/1440,seconds=time.perf_counter()-t0))
+          # Precompute entry signal indexes once per rule. Long-only spot, no leverage.
+          def kernel(ix,o,h,l,start,end,tp,sl,hold,cost):
+              count=win=0;eq=peak=1.;dd=gp=gl=0.;last=start-1
+              for q in range(len(ix)):
+                  i=ix[q];a=i+2
+                  if a<start or a<=last:continue
+                  b=a+hold
+                  if b>=end:break
+                  entry=o[a];target=entry*(1+tp);stop=entry*(1-sl);ex=o[b];j=b
+                  for k in range(a,b):
+                      if o[k]<=stop:ex=o[k];j=k;break
+                      if l[k]<=stop:ex=stop;j=k;break
+                      if h[k]>=target:ex=target;j=k;break
+                  r=ex/entry-1-cost;count+=1
+                  if r>0:win+=1;gp+=r
+                  else:gl-=r
+                  eq*=1+r;peak=max(peak,eq);dd=max(dd,1-eq/peak);last=j
+              return np.array([count,win,eq-1,dd,gp,gl])
+          fast=njit(kernel)
+          def sig(look,slow,threshold,family):
+              f=np.zeros(n);s=np.zeros(n)
+              f[look:]=c[look:]/c[:-look]-1;s[slow:]=c[slow:]/c[:-slow]-1
+              m=(f<-threshold)&(s>0) if family==0 else (f>threshold)&(s>0) if family==1 else (f<-threshold)&(s<0)
+              m[:max(look,slow)]=False
+              return np.flatnonzero(m)
+          ix=sig(5,60,.002,0);args=(ix,o,h,l,60,t,.008,.01,60,.0024)
+          x=kernel(*args);s0=time.perf_counter();y=fast(*args);compile_s=time.perf_counter()-s0
+          assert np.allclose(x,y,rtol=1e-10,atol=1e-10)
+          py=[];jit=[]
+          for _ in range(3):
+              s0=time.perf_counter();kernel(*args);py.append(time.perf_counter()-s0)
+          for _ in range(100):
+              s0=time.perf_counter();fast(*args);jit.append(time.perf_counter()-s0)
+          p=statistics.median(py);j=statistics.median(jit)
+          log('TURBO_SPEED',dict(symbol=S,python_ms=p*1000,compiled_ms=j*1000,speedup=p/max(j,1e-12),compile_seconds=compile_s,parity=True,benchmark_trades=int(x[0])))
+          def good(m,min_n):
+              return m[0]>=min_n and m[1]/m[0]>=.75 and m[2]>0 and m[3]<=.10 and (m[5]==0 or m[4]/m[5]>=1.2)
+          def fmt(m):return dict(n=int(m[0]),win=float(m[1]/m[0]) if m[0] else None,net_pct=float(m[2]*100),realized_dd_pct=float(m[3]*100),pf=float(m[4]/m[5]) if m[5] else None)
+          selected=[];tested=0;train_pass=0;s0=time.perf_counter()
+          # New hypothesis: short impulse relative to prior range, volume spike,
+          # and directional slow trend, with optional UTC session filter.
+          def rolling_mean(x,k):
+              z=np.concatenate(([0.],np.cumsum(x)))
+              out=np.zeros(len(x));out[k:]=(z[k:len(x)]-z[:len(x)-k])/k
+              return out
+          rng=(h-l)/c; vr=rolling_mean(v,30); rr=rolling_mean(rng,30)
+          hour=(ts//3600000)%24
+          memo={}
+          def adaptive_signal(look,slow,threshold,family,vol_mult,range_mult,session):
+              key=(look,slow,threshold,family,vol_mult,range_mult,session)
+              if key in memo:return memo[key]
+              f=np.zeros(n);s=np.zeros(n)
+              f[look:]=c[look:]/c[:-look]-1;s[slow:]=c[slow:]/c[:-slow]-1
+              m=(f<-threshold)&(s>0) if family==0 else (f>threshold)&(s>0) if family==1 else (f<-threshold)&(s<0)
+              m &= (v>=vol_mult*vr)&(rng>=range_mult*rr)
+              if session!='all':
+                  a,b={'asia':(0,8),'europe':(8,16),'us':(16,24)}[session]
+                  m &= (hour>=a)&(hour<b)
+              m[:max(look,slow,30)]=False
+              ix=np.flatnonzero(m);memo[key]=ix
+              return ix
+          records=[]
+          def objective(trial):
+              global tested,train_pass
+              look=trial.suggest_categorical('look',[1,3,5,15])
+              slow=trial.suggest_categorical('slow',[30,60,240])
+              threshold=trial.suggest_categorical('threshold',[.001,.002,.004,.008])
+              family=trial.suggest_int('family',0,2)
+              vol_mult=trial.suggest_categorical('volume',[1.,1.5,2.])
+              range_mult=trial.suggest_categorical('range',[.75,1.,1.5])
+              session=trial.suggest_categorical('session',['all','asia','europe','us'])
+              tp=trial.suggest_categorical('tp',[.004,.006,.008,.012,.02])
+              sl=trial.suggest_categorical('sl',[.004,.008,.015,.025])
+              hold=trial.suggest_categorical('hold',[5,15,30,60,240])
+              ix=adaptive_signal(look,slow,threshold,family,vol_mult,range_mult,session)
+              tested+=1
+              m=fast(ix,o,h,l,60,t,tp,sl,hold,.0039)
+              # Score only on training; validation and holdout are not fed back into TPE.
+              if m[0]<100:return -1000.+float(m[0])/100
+              wr=m[1]/m[0];pf=m[4]/m[5] if m[5] else 10.
+              score=float(m[2] - 4*max(0,.75-wr) - 2*max(0,m[3]-.10) - max(0,1.2-pf))
+              if good(m,100):
+                  train_pass+=1
+                  records.append((trial.number,score,look,slow,threshold,family,vol_mult,range_mult,session,tp,sl,hold,fmt(m)))
+              return score
+          study=optuna.create_study(direction='maximize',sampler=optuna.samplers.TPESampler(seed=20261216))
+          study.optimize(objective,n_trials=350)
+          # Freeze at most one top training policy per family and hold before validation.
+          shortlist={}
+          for x in records:
+              key=(x[5],x[11])
+              if key not in shortlist or x[1]>shortlist[key][1]:shortlist[key]=x
+          for _,score,look,slow,threshold,family,vm,rm,session,tp,sl,hold,tr in shortlist.values():
+              ix=adaptive_signal(look,slow,threshold,family,vm,rm,session)
+              w=fast(ix,o,h,l,t,u,tp,sl,hold,.0039)
+              if good(w,30):selected.append((float(w[2]),look,slow,threshold,family,tp,sl,hold,tr,fmt(w),vm,rm,session))
+          elapsed=time.perf_counter()-s0
+          log('ADAPTIVE_SCREEN',dict(symbol=S,trials=tested,unique_parameter_sets=len({json.dumps(x.params,sort_keys=True) for x in study.trials}),training_pass=train_pass,validation_candidates=len(shortlist),validation_pass=len(selected),seconds=elapsed,configs_per_second=tested/elapsed))
+          # Frozen top rule per family/hold. No holdout selection.
+          frozen={}
+          for x in selected:
+              key=(x[4],x[7])
+              if key not in frozen or x[0]>frozen[key][0]:frozen[key]=x
+          results=[]
+          for _,look,slow,threshold,family,tp,sl,hold,tr,va,vm,rm,session in frozen.values():
+              ix=adaptive_signal(look,slow,threshold,family,vm,rm,session)
+              base=fast(ix,o,h,l,u,n,tp,sl,hold,.0024);stress=fast(ix,o,h,l,u,n,tp,sl,hold,.0039)
+              # Reset-window audit is a diagnostic only, not a continuous trade ledger.
+              windows={}
+              for days,min_n in [(1,3),(7,20),(30,100),(90,300),(180,600),(365,1000)]:
+                  w=days*1440;total=covered=passed=0
+                  for end in range(u+w,n+1,1440):
+                      m=fast(ix,o,h,l,end-w,end,tp,sl,hold,.0024);total+=1
+                      covered+=m[0]>=min_n;passed+=good(m,min_n)
+                  windows[str(days)]=dict(total=total,covered=int(covered),passed=int(passed),status='INSUFFICIENT_HISTORY' if not total else 'PASS' if passed==total else 'NOT_CERTIFIED')
+              result=dict(symbol=S,look=look,slow=slow,threshold=threshold,family=family,volume=vm,range=rm,session=session,tp=tp,sl=sl,hold=hold,train=tr,validation=va,test=fmt(base),stress=fmt(stress),reset_windows=windows)
+              log('ADAPTIVE_RESULT',result);results.append(result)
+          log('ADAPTIVE_SUMMARY',dict(symbol=S,configs=tested,validation_pass=len(selected),locked_test=len(results),positive_75_min100=sum(r['test']['n']>=100 and r['test']['win']>=.75 and r['test']['net_pct']>0 and r['stress']['win']>=.75 and r['stress']['net_pct']>0 for r in results),certified=0))
+          PY
