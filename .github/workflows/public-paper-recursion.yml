@@ -105,6 +105,37 @@ jobs:
           fee=.006; slip=.0005; alloc=10
           fee_scenarios=[.0005,.0015,.006]
           def err(e):return 'HTTP_'+str(e.code) if isinstance(e,urllib.error.HTTPError) else type(e).__name__
+          # Fixed exploratory challenger protocol, frozen before the next live cohort.
+          # Low-fee screening is hypothetical; realized model outcomes still use the
+          # existing 0.60% per-side base scenario, with separately reported sensitivity.
+          def challenge(a,b):
+              gate_fee=.0005
+              hurdle=(1+gate_fee)/(1-gate_fee)*(1+slip)/(1-slip)*b['ask']/b['bid']-1
+              threshold=hurdle+.0005
+              m=a[10][4]/a[5][4]-1
+              m10=a[10][4]/a[0][4]-1
+              last=a[10][4]/a[9][4]-1
+              prior_high=max(x[2] for x in a[5:10])
+              vol=sum(x[5] for x in a[6:]); prior_vol=sum(x[5] for x in a[1:6])
+              vr=vol/prior_vol if prior_vol>0 else 0
+              share=b['bidSize']/(b['bidSize']+b['askSize'])
+              signals=[('v2_cost_breakout',a[10][4]/prior_high-1>threshold),('v2_flow_confirmation',m>threshold and share>=.65 and vr>=1.25),('v2_reversal_confirmation',m < -threshold and last>threshold/2 and share>=.60),('v2_trend_continuation',m>threshold and m10>2*threshold and last>0 and vr>=1 and share>=.50)]
+              return signals,{'gateFeeHypothetical':gate_fee,'breakEvenBidMove':hurdle,'threshold':threshold,'bidDepthShare':share,'volumeRatio':vr,'momentum5':m,'momentum10':m10,'lastMinute':last}
+          def challenge_checks():
+              def bars(prices):return [[i*60,p,p,p,p,10] for i,p in enumerate(prices)]
+              b={'bid':100.,'ask':100.01,'bidSize':9.,'askSize':1.}
+              flat=bars([100]*11)
+              assert not any(v for _,v in challenge(flat,b)[0])
+              up=bars([100]*10+[104])
+              assert dict(challenge(up,b)[0])['v2_cost_breakout']
+              wide=dict(b,ask=110.)
+              assert not any(v for _,v in challenge(up,wide)[0])
+              down=bars([100]*9+[94,95])
+              assert dict(challenge(down,b)[0])['v2_reversal_confirmation']
+              assert not dict(challenge(down,dict(b,bidSize=1.,askSize=9.))[0])['v2_reversal_confirmation']
+              return 5
+          challenger_checks=challenge_checks()
+          print('CHALLENGER_V2_SYNTHETIC_CHECKS',challenger_checks)
           def entry(pair):
               try:
                   cutoff=int(time.time()//60)*60
@@ -115,10 +146,15 @@ jobs:
                   momentum=a[10][4]/a[5][4]-1; v=sum(x[5] for x in a[6:]); pv=sum(x[5] for x in a[1:6])
                   predicted=now(); b=quote(pair); qty=alloc/(b['ask']*(1+slip)*(1+fee))
                   models=[]
-                  for name,long in [('momentum',momentum>0),('reversal',momentum<0),('volume_momentum',momentum>0 and v>pv),('cost_filtered_momentum',momentum>((1+fee)/(1-fee)*(1+slip)/(1-slip)*b['ask']/b['bid']-1))]:
-                      action='LONG' if long and qty<=b['askSize'] else ('REJECTED_DEPTH' if long else 'CASH')
-                      models.append({'model':name,'action':action,'qty':qty if action=='LONG' else 0,'allocationEUR':alloc if action=='LONG' else 0})
-                  return {'pair':pair,'ok':True,'predictedAt':predicted,'cutoff':cutoff,'candles':a,'momentum':momentum,'volume':v,'previousVolume':pv,'entry':b,'deadline':b['received']+horizon*1000,'models':models}
+                  controls=[('momentum',momentum>0),('reversal',momentum<0),('volume_momentum',momentum>0 and v>pv),('cost_filtered_momentum',momentum>((1+fee)/(1-fee)*(1+slip)/(1-slip)*b['ask']/b['bid']-1))]
+                  challengers,features=challenge(a,b)
+                  # Signal and modeled quote use the same observed book snapshot;
+                  # this is a paper estimate, not an actual or guaranteed fill.
+                  for arm,signals in [('control',controls),('challenger_v2',challengers)]:
+                      for name,long in signals:
+                          action='LONG' if long and qty<=b['askSize'] else ('REJECTED_DEPTH' if long else 'CASH')
+                          models.append({'model':name,'arm':arm,'action':action,'qty':qty if action=='LONG' else 0,'allocationEUR':alloc if action=='LONG' else 0})
+                  return {'pair':pair,'ok':True,'predictedAt':predicted,'cutoff':cutoff,'candles':a,'momentum':momentum,'volume':v,'previousVolume':pv,'entry':b,'deadline':b['received']+horizon*1000,'models':models,'challengerFeatures':features}
               except Exception as e:return {'pair':pair,'ok':False,'error':err(e)}
           pairs=['BTC-EUR','ETH-EUR','SOL-EUR']
           # Four fixed historical wallet candidates and four challenger families; no claims of independent trades.
@@ -149,6 +185,7 @@ jobs:
           with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex: entries=list(ex.map(entry,pairs))
           row={'schema':'HOSTED_PAPER_BATCH_V1','status':'FROZEN','mode':'PAPER_ONLY','runId':rid,'attempt':attempt,'hop':int(hop),'parent':parent or None,'horizonSeconds':horizon,'ledgerSha':ledger_sha,'frozenAt':now(),'feePerSide':fee,'slippagePerSide':slip,'realEUR':0,'officialEURUnchanged':True,'entries':entries,'limits':'Exploratory challengers only, no winner certification, no real fills, no additive PNL.'}
           row['feeScenarios']=fee_scenarios
+          row['challengerProtocol']={'id':'COST_DEPTH_V2_FIXED','syntheticChecksPassed':challenger_checks,'controlSlots':4,'challengerSlots':4,'gateFeeHypothetical':.0005,'extraBidMoveBuffer':.0005,'noPromotion':True}
           row['researchPlan']={'walletSlots':4,'challengerSlots':4,'walletLookbackHours':24,'winnerQualification':'Requires conservative flat-to-flat reconstruction, duration, funding completeness and out-of-sample replication; not certified.'}
           try: frozen_sha=put(p,row)
           except Exception:fail('FREEZE_PERSISTENCE_FAILED')
@@ -170,7 +207,7 @@ jobs:
                       if now()<d+1500:time.sleep(.05)
               outcomes=[]
               for m in x['models']:
-                  o={'model':m['model'],'action':m['action']}
+                  o={'model':m['model'],'arm':m['arm'],'action':m['action']}
                   if m['action']=='CASH':o.update(status='CASH_CONTROL_ONLY',pnlEUR=0)
                   elif m['action']=='REJECTED_DEPTH':o.update(status='NO_ENTRY_DEPTH')
                   elif not book:o.update(status='MISSED_TIMELY_EXIT')
@@ -246,6 +283,13 @@ jobs:
           rows=[o for x in exits for o in x['outcomes']]
           closed=[x for x in rows if x['status']=='MODELED_CLOSE']
           row.update(status='SETTLED',settledAt=now(),exits=exits,summary={'validPairs':len(valid),'closed':len(closed),'positive':sum(x['pnlEUR']>0 for x in closed),'missed':sum(x['status']=='MISSED_TIMELY_EXIT' for x in rows),'certified':0,'walletQueriesSucceeded':sum(w.get('status')=='RAW_FILLS_AND_FUNDING_OBSERVED' for w in winner_results),'walletSlots':len(wallets),'challengerSlots':4})
+          def arm_summary(arm):
+              a=[x for x in rows if x.get('arm')==arm]
+              c=[x for x in a if x['status']=='MODELED_CLOSE']
+              return {'opportunities':len(a),'closed':len(c),'cash':sum(x['status']=='CASH_CONTROL_ONLY' for x in a),'missed':sum(x['status']=='MISSED_TIMELY_EXIT' for x in a),'positive':sum(x['returnNet']>0 for x in c),'meanNet':sum(x['returnNet'] for x in c)/len(c) if c else None,'fees':[{'feePerSide':f,'n':len(v),'positive':sum(x>0 for x in v),'meanNet':sum(v)/len(v) if v else None} for f in fee_scenarios for v in [[y['returnNet'] for x in c for y in x.get('feeSensitivity',[]) if y['feePerSide']==f]]]}
+          row['summary']['arms']={arm:arm_summary(arm) for arm in ('control','challenger_v2')}
+          row['summary']['controlSlots']=4
+          row['summary']['challengerProtocol']='COST_DEPTH_V2_FIXED'
           try:
               if len(encode(row))>350000:fail('SETTLEMENT_MANIFEST_OVERSIZE')
               put(p,row,frozen_sha)
