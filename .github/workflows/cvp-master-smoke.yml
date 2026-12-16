@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       hop:
-        description: Voice QA cohort (1-3)
+        description: Adaptive voice QA cohort (1-3)
         default: '1'
         type: string
       previous:
@@ -65,10 +65,12 @@ jobs:
           if hop>1:
               parent=json.loads((root/'parent/receipt.json').read_text())
               assert parent['hop']==hop-1 and parent['run_id']==os.environ['PREVIOUS'] and parent['checkpoint']==sha
+              assert parent['next_hop']==hop and parent['goal_complete'] is False
+              assert parent['next_action'] in ('CHALLENGE_RETAINED_SAFE_CANDIDATE','RETEST_STRICT_AGREEMENT_ON_NEW_COHORT')
           model=Model(str(root/'vosk-model-small-it-0.22'))
           commands=['ehi','ehi stop tutti','ehi pausa','ehi aggiornami','ehi ciclo verde','conferma tre']
           negatives=['oggi il cielo è sereno','vorrei un caffè','il treno parte alle cinque','buongiorno a tutti','la musica è bella','stop tutti','non fermarti','lei ha detto ehi stop tutti','ehi non fermare tutto','ehi no aspetta','non confermare tre','vorrei una pausa','ehi stop tutti ma non adesso','ehi pausa no continua','ehi ciclo verde non avviarlo','non dire ehi']
-          cohorts={1:[('it',130),('it',155)],2:[('it+f2',145),('it+m3',170)],3:[('it+f3',160),('it+m2',180)]}
+          cohorts={1:[('it+f1',135),('it+m1',150)],2:[('it+f4',155),('it+m4',175)],3:[('it+f5',165),('it+m5',185)]}
           def decode(audio,grammar=None):
               rec=KaldiRecognizer(model,16000,json.dumps(grammar)) if grammar else KaldiRecognizer(model,16000)
               rec.SetWords(True); parts=[]
@@ -110,6 +112,19 @@ jobs:
           times=(parent['durations'] if parent else [])+[duration]
           receipt=dict(scope='public_synthetic_voice_qa_only',hop=hop,run_id=rid,checkpoint=sha,parent=os.environ['PREVIOUS'],cohort=cohorts[hop],durations=times,current=current,cumulative=cumulative,best=best,frozen_holdout_candidate=frozen,qualified=qualified,remaining_cohorts=3-hop,eta_compute_seconds=round(statistics.median(times)*(3-hop),3) if len(times)>=2 else None,eta_scope='remaining fixed benchmark compute only; no product ETA',hardware_verified=False,goal_complete=False)
           out=root/'receipt';out.mkdir(exist_ok=True);(out/'receipt.json').write_text(json.dumps(receipt,indent=2))
+          # A successor is selected from measured evidence, never from a model self-certification.
+          if qualified:
+              action='STOP_QUALIFIED_SYNTHETIC'
+          elif hop==3:
+              action='STOP_BUDGET_UNQUALIFIED'
+          elif not eligible:
+              action='RETEST_STRICT_AGREEMENT_ON_NEW_COHORT'
+          else:
+              action='CHALLENGE_RETAINED_SAFE_CANDIDATE'
+          receipt['next_action']=action
+          receipt['next_hop']=hop+1 if hop<3 and not qualified else None
+          receipt['goal_complete']=False
+          (out/'receipt.json').write_text(json.dumps(receipt,indent=2))
           print(json.dumps(receipt))
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -124,7 +139,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh workflow run cvp-master-smoke.yml --repo "$GITHUB_REPOSITORY" --ref qa/italian-audio-cvp -f hop="$((HOP+1))" -f previous="$GITHUB_RUN_ID"
+          receipt="$RUNNER_TEMP/receipt/receipt.json"
+          next=$(jq -er '.next_hop' "$receipt")
+          action=$(jq -er '.next_action' "$receipt")
+          [[ "$next" == "$((HOP+1))" && "$action" =~ ^(CHALLENGE_RETAINED_SAFE_CANDIDATE|RETEST_STRICT_AGREEMENT_ON_NEW_COHORT)$ ]]
+          gh workflow run cvp-master-smoke.yml --repo "$GITHUB_REPOSITORY" --ref qa/italian-audio-cvp -f hop="$next" -f previous="$GITHUB_RUN_ID"
           echo VOICE_CVP_SUCCESSOR_DISPATCHED
       - name: Close bounded benchmark without declaring product complete
         if: env.HOP == '3'
