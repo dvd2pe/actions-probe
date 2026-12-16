@@ -1,0 +1,72 @@
+name: Italian gated command recognition CVP
+on:
+  push:
+    branches: ['qa/italian-audio-cvp']
+    paths: ['.github/workflows/italian-gated-asr.yml']
+permissions:
+  contents: read
+jobs:
+  calibrate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Install public offline recognizer
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends espeak-ng ffmpeg unzip
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install vosk==0.3.45
+          curl -fsSL --max-filesize 62914560 --max-time 120 https://alphacephei.com/vosk/models/vosk-model-small-it-0.22.zip -o "$RUNNER_TEMP/model.zip"
+          echo "9ec65e75861d1c6c2e457cccd932705340dcdf233f5b239f00733b4de0bf3267  $RUNNER_TEMP/model.zip" | sha256sum -c
+          unzip -q "$RUNNER_TEMP/model.zip" -d "$RUNNER_TEMP"
+      - name: Compare grammar and independent wake evidence on held-out audio
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" - <<'PY'
+          import json,os,subprocess,wave,time,statistics
+          from pathlib import Path
+          from vosk import Model,KaldiRecognizer,SetLogLevel
+          SetLogLevel(-1)
+          root=Path(os.environ['RUNNER_TEMP'])
+          model=Model(str(root/'vosk-model-small-it-0.22'))
+          commands=['ehi','ehi stop tutti','ehi pausa','ehi aggiornami','ehi ciclo verde','conferma tre']
+          negatives=['oggi il cielo è sereno','vorrei un caffè','il treno parte alle cinque','buongiorno a tutti','la musica è bella','stop tutti','non fermarti','lei ha detto ehi stop tutti','ehi non fermare tutto','ehi no aspetta','non confermare tre','vorrei una pausa','ehi stop tutti ma non adesso','ehi pausa no continua','ehi ciclo verde non avviarlo','non dire ehi']
+          def decode(audio,grammar=None):
+              rec=KaldiRecognizer(model,16000,json.dumps(grammar)) if grammar else KaldiRecognizer(model,16000)
+              rec.SetWords(True); parts=[]
+              for i in range(0,len(audio),3200):
+                  if rec.AcceptWaveform(audio[i:i+3200]): parts.append(json.loads(rec.Result()))
+              parts.append(json.loads(rec.FinalResult()))
+              words=[w for p in parts for w in p.get('result',[])]
+              return (' '.join(p.get('text','') for p in parts if p.get('text')),min((w['conf'] for w in words),default=0))
+          rows=[]
+          for speed,voice,split in [(130,'it','train'),(155,'it','train'),(180,'it','train'),(145,'it+f2','holdout'),(170,'it+m3','holdout')]:
+              for target in commands+negatives:
+                  raw=root/'raw.wav'; pcm=root/'pcm.wav'
+                  subprocess.run(['espeak-ng','-v',voice,'-s',str(speed),'-w',str(raw),target],check=True)
+                  subprocess.run(['ffmpeg','-y','-loglevel','error','-i',str(raw),'-ac','1','-ar','16000','-c:a','pcm_s16le',str(pcm)],check=True)
+                  with wave.open(str(pcm),'rb') as f: audio=f.readframes(f.getnframes())
+                  t=time.monotonic()
+                  opened,oc=decode(audio)
+                  constrained,gc=decode(audio,commands+['[unk]'])
+                  rows.append(dict(target=target,positive=target in commands,split=split,voice=voice,speed=speed,open=opened,grammar=constrained,confidence=gc,ms=round((time.monotonic()-t)*1000)))
+          def predict(row,threshold,gated):
+              g=row['grammar']
+              if g not in commands or row['confidence']<threshold:return ''
+              if gated and g.startswith('ehi') and not (row['open']=='ehi' or row['open'].startswith('ehi ')):return ''
+              if gated and g=='conferma tre' and row['open']!=g:return ''
+              return g
+          def measure(split,threshold,gated):
+              rr=[r for r in rows if r['split']==split]
+              pos=[r for r in rr if r['positive']];neg=[r for r in rr if not r['positive']]
+              return dict(exact=sum(predict(r,threshold,gated)==r['target'] for r in pos),positive=len(pos),false_command=sum(bool(predict(r,threshold,gated)) for r in neg),negative=len(neg))
+          candidates=[]
+          for gated in [False,True]:
+              for threshold in [0,.5,.65,.8,.9,.95,.99]:
+                  candidates.append(dict(gated=gated,threshold=threshold,train=measure('train',threshold,gated)))
+          safe=[c for c in candidates if c['train']['false_command']==0]
+          best=max(safe,key=lambda c:c['train']['exact']) if safe else None
+          holdout=measure('holdout',best['threshold'],best['gated']) if best else None
+          print(json.dumps(dict(scope='synthetic_only_no_deployment',samples=len(rows),median_ms=statistics.median(r['ms'] for r in rows),selected=best,holdout=holdout,candidates=candidates,qualified=bool(best and holdout['false_command']==0 and holdout['exact']==holdout['positive'])),ensure_ascii=False))
+          assert len(rows)==110
+          PY
