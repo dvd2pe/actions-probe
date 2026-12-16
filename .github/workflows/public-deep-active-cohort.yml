@@ -1,0 +1,116 @@
+name: Public deep active cohort audit
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-deep-active-cohort.yml']
+permissions:
+  contents: read
+concurrency:
+  group: public-deep-active-cohort
+  cancel-in-progress: false
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Screen public leaderboard and audit complete positions
+        run: |
+          python3 - <<'PY'
+          import json,time,urllib.request,urllib.error,collections,statistics,math,re,hashlib
+          from decimal import Decimal as D
+          def get(url,p=None):
+              req=urllib.request.Request(url,data=json.dumps(p).encode() if p else None,headers={'Content-Type':'application/json','User-Agent':'public-research-diagnostic/1.0'})
+              with urllib.request.urlopen(req,timeout=35) as r:return json.load(r)
+          b=get('https://stats-data.hyperliquid.xyz/Mainnet/leaderboard')
+          rows=b['leaderboardRows']; eligible=[]
+          for x in rows:
+              try:
+                  w=dict(x['windowPerformances']); address=x['ethAddress']
+                  if not re.fullmatch('0x[a-fA-F0-9]{40}',address):continue
+                  pnl=[float(w[k]['pnl']) for k in ('week','month','allTime')]
+                  roi=[float(w[k]['roi']) for k in ('week','month')]
+                  equity=float(x['accountValue']); volume=float(w['month']['vlm']); daily=float(w.get('day',{}).get('vlm',0))
+                  if not all(math.isfinite(z) for z in pnl+roi+[equity,volume,daily]):continue
+                  if min(pnl)>0 and 0<roi[0]<=1 and 0<roi[1]<=2 and 1000<=equity<=1000000 and volume>=10000:
+                      eligible.append((min(roi[0],roi[1]/4),address,pnl,roi,equity,daily,volume))
+              except (ValueError,TypeError,KeyError):continue
+          active=[x for x in eligible if x[5]>=1000]
+          # Sample both recent activity and profitability, not profitability alone.
+          a=sorted(active,key=lambda x:x[5],reverse=True)[:3]
+          b=sorted(active,key=lambda x:x[0],reverse=True)
+          selected=[x for x in b if x[1] not in {z[1] for z in a}][:3]
+          print('COHORT_SCREEN',json.dumps(dict(total=len(rows),eligible=len(eligible),active_eligible=len(active),sample=len(selected),selection='positive week/month/lifetime pnl; day volume >=1000; 3 highest capped ROI score excluding the 3 highest daily-volume accounts')),flush=True)
+          assert selected
+          print('COHORT_FROZEN',hashlib.sha256(json.dumps(selected,sort_keys=True).encode()).hexdigest(),flush=True)
+          def pos(f):
+              p=D(f['startPosition']);return p,p+D(f['sz'])*(1 if f['side']=='B' else -1)
+          def rounds(raw):
+              groups=collections.defaultdict(list);prev={};active={};complete=[];gaps=amb=skipped=0
+              for f in {(x['coin'],x['tid'],x['time']):x for x in raw}.values():
+                  groups[(f['coin'],f['time'])].append(f)
+              for (c,t),g in sorted(groups.items()):
+                  if c.startswith('@') or '/' in c or any(f['side'] not in ('A','B') or D(f['sz'])<=0 or f.get('feeToken','USDC')!='USDC' or f.get('dir','').startswith(('Buy','Sell')) for f in g):
+                      skipped+=len(g);active.pop(c,None);prev.pop(c,None);continue
+                  if len(g)>1:
+                      p=prev.get(c);g=list(g);ordered=[]
+                      if p is None:
+                          ends={pos(f)[1] for f in g}
+                          starts=[f for f in g if pos(f)[0] not in ends]
+                          if len(starts)==1:p=pos(starts[0])[0]
+                      while g and p is not None:
+                          cand=[f for f in g if pos(f)[0]==p]
+                          if len(cand)!=1:break
+                          f=cand[0];g.remove(f);ordered.append(f);p=pos(f)[1]
+                      if g:
+                          amb+=len(g)+len(ordered);active.pop(c,None);prev.pop(c,None);continue
+                      g=ordered
+                  for f in g:
+                      p,n=pos(f);q=D(f['sz']);fee=D(f['fee']);pnl=D(f['closedPnl'])
+                      if c in prev and prev[c]!=p:gaps+=1;active.pop(c,None)
+                      prev[c]=n
+                      if p==0 and n!=0:active[c]=[t,pnl-fee]
+                      elif c in active:
+                          a=active[c];flip=p*n<0
+                          a[1]+=pnl-(fee*abs(p)/q if flip else fee)
+                          if n==0 or flip:
+                              complete.append((t-a[0],a[1]));active.pop(c,None)
+                              if flip:active[c]=[t,-fee*abs(n)/q]
+                      elif p*n<0:active[c]=[t,-fee*abs(n)/q]
+              return complete,gaps,amb,skipped,len(active)
+          def history(address,start,end):
+              url='https://api.hyperliquid.xyz/info'
+              def page(a,b):
+                  time.sleep(3)
+                  v=get(url,dict(type='userFillsByTime',user=address,startTime=a,endTime=b,aggregateByTime=False))
+                  assert isinstance(v,list)
+                  return v
+              todo=[(start,end)]; records={}; calls=0; unresolved=0
+              while todo:
+                  a,b=todo.pop()
+                  if calls>=9:
+                      unresolved+=1; continue
+                  v=page(a,b); calls+=1
+                  if len(v)>=2000 and a<b and calls+2<=9:
+                      m=(a+b)//2;todo.extend([(a,m),(m+1,b)]);continue
+                  if len(v)>=2000:unresolved+=1
+                  for x in v:records[(x['coin'],x['tid'],x['time'])]=x
+              return list(records.values()),calls,unresolved
+          end=int(time.time()*1000);total=short=positive=0;audited=0; qualified=0; raw_count=0
+          for i,(_,address,pnl,roi,equity,daily,volume) in enumerate(selected):
+              try:
+                  raw,calls,unresolved=history(address,end-7*86400000,end)
+              except urllib.error.HTTPError as e:
+                  if e.code==429:
+                      print('RATE_LIMIT_STOP 429',flush=True);break
+                  raise
+              assert isinstance(raw,list)
+              rr,g,a,s,o=rounds(raw); ss=[x for x in rr if 60000<=x[0]<=3600000]
+              audited+=1;raw_count+=len(raw);total+=len(rr);short+=len(ss);positive+=sum(x[1]>0 for x in ss)
+              net=sum((x[1] for x in ss),D(0)); wins=sum(x[1]>0 for x in ss)
+              candidate=len(ss)>=20 and net>0 and wins/len(ss)>=.6 and g==0 and a==0 and unresolved==0 and len(raw)<10000
+              qualified+=candidate
+              print('COHORT_AUDIT',json.dumps(dict(rank=i+1,week_roi=roi[0],month_roi=roi[1],day_volume=daily,public_id_hash=hashlib.sha256(address.lower().encode()).hexdigest(),fills=len(raw),requests=calls,unresolved_pages=unresolved,span_hours=(max(x['time'] for x in raw)-min(x['time'] for x in raw))/3600000 if raw else 0,short_net_reported_usdc=str(net),short_win_rate=wins/len(ss) if ss else None,activity_gate=candidate,complete=len(rr),short=len(ss),short_positive=sum(x[1]>0 for x in ss),median_minutes=statistics.median(x[0]/60000 for x in rr) if rr else None,position_gaps=g,ambiguous_fills=a,skipped=s,open=o,possible_truncation=unresolved>0 or len(raw)>=10000)),flush=True)
+              time.sleep(4)
+          print('COHORT_SUMMARY',json.dumps(dict(audited=audited,fills=raw_count,complete=total,short=short,short_positive=positive,activity_gate=qualified,certified=0)),flush=True)
+          assert audited==len(selected)
+          PY
