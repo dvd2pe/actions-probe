@@ -210,10 +210,28 @@ jobs:
           try: frozen_sha=put(p,row)
           except Exception:fail('FREEZE_PERSISTENCE_FAILED')
           print('COHORT_FROZEN_PRIVATE')
+          def attention_snapshot():
+              # Observe only after freezing this cohort; never use in its predictions.
+              if int(hop)%3!=0:return {'status':'NOT_DUE','cadenceHops':3}
+              import xml.etree.ElementTree as ET
+              requested=now()
+              try:
+                  req=urllib.request.Request('https://trends.google.com/trending/rss?geo=US',headers={'User-Agent':'CVP-public-research/1.0','Accept':'application/rss+xml'})
+                  with urllib.request.urlopen(req,timeout=4) as response:
+                      raw=response.read(500001);received=now();date=response.headers.get('Date')
+                  if len(raw)>500000:raise ValueError('RSS_OVERSIZE')
+                  root=ET.fromstring(raw);items=root.findall('./channel/item')
+                  if not items:raise ValueError('RSS_EMPTY')
+                  observed=[{'title':(i.findtext('title') or '')[:300],'published':(i.findtext('pubDate') or '')[:80]} for i in items[:100]]
+                  terms=('bitcoin','ethereum','solana','crypto','nasdaq','federal reserve','inflation')
+                  return {'status':'OBSERVED','source':'Google Trending Now RSS US','requestedAt':stamp(requested),'receivedAt':stamp(received),'serverDate':date,'sha256':hashlib.sha256(raw).hexdigest(),'items':observed,'keywordMatches':{t:sum(t in x['title'].lower() for x in observed) for t in terms},'use':'future research only; top trending queries, not keyword search-volume or trading signal'}
+              except Exception as e:
+                  return {'status':'UNAVAILABLE','source':'Google Trending Now RSS US','requestedAt':stamp(requested),'receivedAt':stamp(now()),'error':err(e)}
           valid=[x for x in entries if x['ok']]
           wallets=winner_slots()
-          pool=concurrent.futures.ThreadPoolExecutor(max_workers=4)
+          pool=concurrent.futures.ThreadPoolExecutor(max_workers=5)
           winner_futures=[pool.submit(research_wallet,w) for w in wallets]
+          attention_future=pool.submit(attention_snapshot)
           def settle(x):
               d=x['deadline']; book=None; errors=[]
               while now()<d:time.sleep(min(.25,max(0,(d-now())/1000)))
@@ -239,7 +257,8 @@ jobs:
                   outcomes.append(o)
               return {'pair':x['pair'],'deadline':d,'exit':book,'errors':errors,'outcomes':outcomes}
           with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex: exits=list(ex.map(settle,valid))
-          winner_results=[f.result() for f in winner_futures];pool.shutdown()
+          winner_results=[f.result() for f in winner_futures]
+          row['attentionSnapshot']=attention_future.result();pool.shutdown()
           # Keep each raw wallet shard below the Contents API inline content limit.
           # The settled manifest stays small; never emit private data to public logs.
           def encode(x):return (json.dumps(x,indent=2)+'\n').encode()
