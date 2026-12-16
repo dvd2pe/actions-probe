@@ -1,0 +1,115 @@
+name: Public multiscale profitable cohort audit
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-multiscale-profitable-cohort.yml']
+permissions:
+  contents: read
+concurrency:
+  group: public-multiscale-profitable-cohort
+  cancel-in-progress: false
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Screen public leaderboard and audit complete positions
+        run: |
+          python3 - <<'PY'
+          import json,time,urllib.request,urllib.error,collections,statistics,math,re,hashlib
+          from decimal import Decimal as D
+          def get(url,p=None):
+              req=urllib.request.Request(url,data=json.dumps(p).encode() if p else None,headers={'Content-Type':'application/json','User-Agent':'public-research-diagnostic/1.0'})
+              with urllib.request.urlopen(req,timeout=35) as r:return json.load(r)
+          b=get('https://stats-data.hyperliquid.xyz/Mainnet/leaderboard')
+          rows=b['leaderboardRows']; eligible=[]
+          for x in rows:
+              try:
+                  w=dict(x['windowPerformances']); address=x['ethAddress']
+                  if not re.fullmatch('0x[a-fA-F0-9]{40}',address):continue
+                  pnl=[float(w[k]['pnl']) for k in ('week','month','allTime')]
+                  roi=[float(w[k]['roi']) for k in ('week','month')]
+                  equity=float(x['accountValue']); volume=float(w['month']['vlm']); daily=float(w.get('day',{}).get('vlm',0))
+                  if not all(math.isfinite(z) for z in pnl+roi+[equity,volume,daily]):continue
+                  if min(pnl)>0 and 0<roi[0]<=1 and 0<roi[1]<=2 and 1000<=equity<=1000000 and volume>=10000:
+                      eligible.append((min(roi[0],roi[1]/4),address,pnl,roi,equity,daily,volume))
+              except (ValueError,TypeError,KeyError):continue
+          active=[x for x in eligible if x[5]>=1000]
+          # Sample both recent activity and profitability, not profitability alone.
+          b=sorted(active,key=lambda x:x[0],reverse=True)
+          selected=b[:3]
+          print('COHORT_SCREEN',json.dumps(dict(total=len(rows),eligible=len(eligible),active_eligible=len(active),sample=len(selected),selection='positive week/month/lifetime pnl; day volume >=1000; 3 highest capped roi score among active wallets')),flush=True)
+          assert selected
+          print('COHORT_FROZEN',hashlib.sha256(json.dumps(selected,sort_keys=True).encode()).hexdigest(),flush=True)
+          def pos(f):
+              p=D(f['startPosition']);return p,p+D(f['sz'])*(1 if f['side']=='B' else -1)
+          def rounds(raw):
+              groups=collections.defaultdict(list);prev={};active={};complete=[];gaps=amb=skipped=0
+              for f in {(x['coin'],x['tid'],x['time']):x for x in raw}.values():
+                  groups[(f['coin'],f['time'])].append(f)
+              for (c,t),g in sorted(groups.items()):
+                  if c.startswith('@') or '/' in c or any(f['side'] not in ('A','B') or D(f['sz'])<=0 or f.get('feeToken','USDC')!='USDC' or f.get('dir','').startswith(('Buy','Sell')) for f in g):
+                      skipped+=len(g);active.pop(c,None);prev.pop(c,None);continue
+                  if len(g)>1:
+                      p=prev.get(c);g=list(g);ordered=[]
+                      if p is None:
+                          ends={pos(f)[1] for f in g}
+                          starts=[f for f in g if pos(f)[0] not in ends]
+                          if len(starts)==1:p=pos(starts[0])[0]
+                      while g and p is not None:
+                          cand=[f for f in g if pos(f)[0]==p]
+                          if len(cand)!=1:break
+                          f=cand[0];g.remove(f);ordered.append(f);p=pos(f)[1]
+                      if g:
+                          amb+=len(g)+len(ordered);active.pop(c,None);prev.pop(c,None);continue
+                      g=ordered
+                  for f in g:
+                      p,n=pos(f);q=D(f['sz']);fee=D(f['fee']);pnl=D(f['closedPnl'])
+                      if c in prev and prev[c]!=p:gaps+=1;active.pop(c,None)
+                      prev[c]=n
+                      if p==0 and n!=0:active[c]=[t,pnl-fee]
+                      elif c in active:
+                          a=active[c];flip=p*n<0
+                          a[1]+=pnl-(fee*abs(p)/q if flip else fee)
+                          if n==0 or flip:
+                              complete.append((t-a[0],a[1]));active.pop(c,None)
+                              if flip:active[c]=[t,-fee*abs(n)/q]
+                      elif p*n<0:active[c]=[t,-fee*abs(n)/q]
+              return complete,gaps,amb,skipped,len(active)
+          end=int(time.time()*1000); audited=0; raw_count=0; totals=collections.Counter(); qualified=0
+          bands=[('under_1m',0,60000),('1_5m',60000,300000),('5_15m',300000,900000),('15_60m',900000,3600000),('1_4h',3600000,14400000),('4_24h',14400000,86400000),('1_7d',86400000,604800000),('7d_plus',604800000,float('inf'))]
+          for i,(_,address,pnl,roi,equity,daily,volume) in enumerate(selected):
+              raw=[]; calls=0; incomplete=0
+              def fetch(lo,hi):
+                  global calls
+                  if calls:time.sleep(4)
+                  calls+=1
+                  return get('https://api.hyperliquid.xyz/info',dict(type='userFillsByTime',user=address,startTime=lo,endTime=hi,aggregateByTime=False))
+              try:
+                  lo=end-30*86400000; todo=[(lo,end,fetch(lo,end))]
+                  while todo:
+                      l,h,p=todo.pop()
+                      if len(p)<2000:raw.extend(p);continue
+                      if calls+2>9 or l>=h:
+                          incomplete+=1;raw.extend(p);continue
+                      m=(l+h)//2
+                      todo.extend([(l,m,fetch(l,m)),(m+1,h,fetch(m+1,h))])
+              except urllib.error.HTTPError as e:
+                  if e.code==429:
+                      print('RATE_LIMIT_STOP 429',flush=True);break
+                  raise
+              raw=list({(x['coin'],x['tid'],x['time']):x for x in raw}.values())
+              rr,g,a,s,o=rounds(raw); audited+=1;raw_count+=len(raw)
+              clean=incomplete==0 and len(raw)<10000 and g==0 and a==0
+              print('MULTISCALE_COVERAGE',json.dumps(dict(rank=i+1,fills=len(raw),requests=calls,unresolved_pages=incomplete,retention_limit_possible=len(raw)>=10000,gaps=g,ambiguous=a,skipped=s,open=o,complete=len(rr))),flush=True)
+              for band,lo,hi in bands:
+                  ss=[x for x in rr if lo<=x[0]<hi]; n=len(ss)
+                  wins=sum(x[1]>0 for x in ss);net=sum((x[1] for x in ss),D(0))
+                  totals[band]+=n
+                  gate=clean and n>=20 and net>0 and wins/n>=.6
+                  qualified+=gate
+                  print('MULTISCALE_BAND',json.dumps(dict(rank=i+1,band=band,n=n,wins=wins,win_rate=wins/n if n else None,reported_net_usdc=str(net),coverage_gate=clean,discovery_gate=gate)),flush=True)
+              time.sleep(5)
+          print('MULTISCALE_SUMMARY',json.dumps(dict(audited=audited,fills=raw_count,by_duration=dict(totals),qualified_bands=qualified,certified=0)),flush=True)
+          assert audited==len(selected)
+          PY
