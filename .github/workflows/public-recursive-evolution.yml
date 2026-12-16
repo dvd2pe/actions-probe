@@ -1,0 +1,188 @@
+name: CVP recursive evolutionary strategy laboratory
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-recursive-evolution.yml']
+permissions:
+  contents: read
+concurrency:
+  group: public-recursive-evolution
+  cancel-in-progress: false
+jobs:
+  screen:
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        symbol: [BTCUSDT, ETHUSDT, SOLUSDT]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SYMBOL: ${{ matrix.symbol }}
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install compiled numerical engine
+        run: |
+          python3 -m venv /tmp/cvp
+          /tmp/cvp/bin/pip install --only-binary=:all: --disable-pip-version-check 'numpy==2.2.6' 'numba==0.61.2'
+      - name: Benchmark identical kernels and screen original strategies
+        run: |
+          /tmp/cvp/bin/python - <<'PY'
+          import calendar,csv,datetime,hashlib,io,itertools,json,os,time,urllib.request,zipfile,statistics
+          import random
+          import numpy as np
+          from numba import njit
+          S=os.environ['SYMBOL']
+          def log(k,v):print(k,json.dumps(v),flush=True)
+          def fetch(url):
+              with urllib.request.urlopen(url,timeout=40) as r:return r.read(64*1024*1024+1)
+          today=datetime.datetime.now(datetime.timezone.utc);rows=[]
+          t0=time.perf_counter()
+          for k in range(6,0,-1):
+              y,m=divmod(today.year*12+today.month-1-k,12);m+=1
+              fn=f'{S}-1m-{y:04d}-{m:02d}.zip'
+              url=f'https://data.binance.vision/data/spot/monthly/klines/{S}/1m/{fn}'
+              raw=fetch(url);assert len(raw)<=64*1024*1024
+              assert hashlib.sha256(raw).hexdigest()==fetch(url+'.CHECKSUM').decode().split()[0].lower()
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  assert len(z.namelist())==1
+                  with z.open(z.namelist()[0]) as f:
+                      month=[]
+                      for x in csv.reader(io.TextIOWrapper(f)):
+                          if not x or not x[0].isdigit():continue
+                          t=int(x[0]);t=t//1000 if t>10**14 else t
+                          month.append((t,*map(float,x[1:6])))
+              assert len(month)==calendar.monthrange(y,m)[1]*1440
+              assert month[0][0]==int(datetime.datetime(y,m,1,tzinfo=datetime.timezone.utc).timestamp()*1000)
+              rows.extend(month)
+          a=np.asarray(rows,dtype=np.float64);del rows
+          ts=a[:,0].astype(np.int64);o,h,l,c,v=[np.ascontiguousarray(a[:,i]) for i in range(1,6)]
+          assert np.all(np.diff(ts)==60000) and np.all(l>0) and np.all(l<=np.minimum(o,c)) and np.all(h>=np.maximum(o,c))
+          n=len(c);t=int(.30*n);u=int(.40*n)
+          log('TURBO_HISTORY',dict(symbol=S,candles=n,days=n/1440,seconds=time.perf_counter()-t0))
+          # Precompute entry signal indexes once per rule. Long-only spot, no leverage.
+          def kernel(ix,o,h,l,start,end,tp,sl,hold,cost):
+              count=win=0;eq=peak=1.;dd=gp=gl=0.;last=start-1
+              for q in range(len(ix)):
+                  i=ix[q];a=i+2
+                  if a<start or a<=last:continue
+                  b=a+hold
+                  if b>=end:break
+                  entry=o[a];target=entry*(1+tp);stop=entry*(1-sl);ex=o[b];j=b
+                  for k in range(a,b):
+                      if o[k]<=stop:ex=o[k];j=k;break
+                      if l[k]<=stop:ex=stop;j=k;break
+                      if h[k]>=target:ex=target;j=k;break
+                  r=ex/entry-1-cost;count+=1
+                  if r>0:win+=1;gp+=r
+                  else:gl-=r
+                  eq*=1+r;peak=max(peak,eq);dd=max(dd,1-eq/peak);last=j
+              return np.array([count,win,eq-1,dd,gp,gl])
+          fast=njit(kernel)
+          def sig(look,slow,threshold,family):
+              f=np.zeros(n);s=np.zeros(n)
+              f[look:]=c[look:]/c[:-look]-1;s[slow:]=c[slow:]/c[:-slow]-1
+              m=(f<-threshold)&(s>0) if family==0 else (f>threshold)&(s>0) if family==1 else (f<-threshold)&(s<0)
+              m[:max(look,slow)]=False
+              return np.flatnonzero(m)
+          ix=sig(5,60,.002,0);args=(ix,o,h,l,60,t,.008,.01,60,.0024)
+          x=kernel(*args);s0=time.perf_counter();y=fast(*args);compile_s=time.perf_counter()-s0
+          assert np.allclose(x,y,rtol=1e-10,atol=1e-10)
+          py=[];jit=[]
+          for _ in range(3):
+              s0=time.perf_counter();kernel(*args);py.append(time.perf_counter()-s0)
+          for _ in range(100):
+              s0=time.perf_counter();fast(*args);jit.append(time.perf_counter()-s0)
+          p=statistics.median(py);j=statistics.median(jit)
+          log('TURBO_SPEED',dict(symbol=S,python_ms=p*1000,compiled_ms=j*1000,speedup=p/max(j,1e-12),compile_seconds=compile_s,parity=True,benchmark_trades=int(x[0])))
+          def good(m,min_n):
+              return m[0]>=min_n and m[1]/m[0]>=.75 and m[2]>0 and m[3]<=.10 and (m[5]==0 or m[4]/m[5]>=1.2)
+          def fmt(m):return dict(n=int(m[0]),win=float(m[1]/m[0]) if m[0] else None,net_pct=float(m[2]*100),realized_dd_pct=float(m[3]*100),pf=float(m[4]/m[5]) if m[5] else None)
+          # Recursion uses training feedback only; locked validation and test run once.
+          # New families: standardized pullback, range expansion, volume-confirmed
+          # momentum, and slow-trend reversal. All long-only spot diagnostic rules.
+          rng=random.Random(20261216)
+          lookbacks=(5,15,30,60)
+          means={};stds={};vols={};range_means={}
+          def avg(x,k):
+              z=np.concatenate(([0.],np.cumsum(x)))
+              a=np.zeros(n);a[k:]=(z[k:n]-z[:n-k])/k
+              return a
+          for k in lookbacks:
+              means[k]=avg(c,k)
+              stds[k]=np.sqrt(np.maximum(0,avg(c*c,k)-means[k]**2))
+              vols[k]=avg(v,k)
+              range_means[k]=avg((h-l)/c,k)
+          slow=np.zeros(n);slow[240:]=c[240:]/c[:-240]-1
+          cache={}
+          domains=(tuple(range(4)),lookbacks,(.5,1.,1.5,2.),(.75,1.,1.5,2.),(.004,.006,.008,.012,.02),(.004,.008,.015,.025),(5,15,30,60,240))
+          def indices(p):
+              key=p[:4]
+              if key in cache:return cache[key]
+              family,k,z,vm=key
+              dev=(c-means[k])/np.maximum(stds[k],1e-12)
+              impulse=np.zeros(n);impulse[k:]=c[k:]/c[:-k]-1
+              active=v>=vm*vols[k]
+              if family==0:m=(dev<=-z)&(slow>0)&active
+              elif family==1:m=(dev>=z)&((h-l)/c>=z*range_means[k])&active
+              elif family==2:m=(dev>=z)&(impulse>0)&(slow>0)&active
+              else:m=(dev<=-z)&(slow<0)&(c>o)&active
+              m[:240]=False
+              cache[key]=np.flatnonzero(m)
+              return cache[key]
+          seen=set();ledger=[];training=[]
+          def random_policy():return tuple(rng.choice(d) for d in domains)
+          def evolve(g,parents):
+              target=2048;new=[];attempts=0;started=time.perf_counter()
+              while len(new)<target and attempts<target*100:
+                  attempts+=1
+                  if parents and rng.random()<.65:
+                      p=list(rng.choice(parents))
+                      for i in rng.sample(range(len(domains)),rng.randint(1,3)):p[i]=rng.choice(domains[i])
+                      p=tuple(p)
+                  else:p=random_policy()
+                  if p in seen:continue
+                  seen.add(p)
+                  m=fast(indices(p),o,h,l,240,t,p[4],p[5],p[6],.0039)
+                  # Score capped to avoid favoring high-return but tiny samples.
+                  wr=m[1]/m[0] if m[0] else 0
+                  pf=m[4]/m[5] if m[5] else (10. if m[4]>0 else 0.)
+                  score=(min(1.,m[2])-3*max(0,.75-wr)-2*max(0,m[3]-.10)-max(0,1.2-pf)-max(0,100-m[0])/100)
+                  new.append((float(score),p,fmt(m)))
+                  if good(m,100):training.append((float(score),p,fmt(m)))
+              new.sort(key=lambda x:x[0],reverse=True)
+              record=dict(symbol=S,generation=g,new_unique=len(new),cumulative_unique=len(seen),duplicates_skipped=attempts-len(new),training_qualified=sum(good(fast(indices(p),o,h,l,240,t,p[4],p[5],p[6],.0039),100) for _,p,_ in new),best_training=new[0][2],seconds=time.perf_counter()-started)
+              ledger.append(record);log('RECURSIVE_GENERATION',record)
+              with open('/tmp/cvp-recursive-ledger.json','w') as f:json.dump(ledger,f,indent=2)
+              if g<4 and not training:
+                  return evolve(g+1,[p for _,p,_ in new[:64]])
+              return 'TRAINING_GATE_REACHED' if training else 'GENERATION_BUDGET_EXHAUSTED'
+          reason=evolve(1,[])
+          # Select only using training. No subsequent search on locked outcomes.
+          frozen={}
+          for score,p,tr in training:
+              key=(p[0],p[6])
+              if key not in frozen or score>frozen[key][0]:frozen[key]=(score,p,tr)
+          validated=[]
+          for score,p,tr in frozen.values():
+              ix=indices(p);w=fast(ix,o,h,l,t,u,p[4],p[5],p[6],.0039)
+              if good(w,30):validated.append((p,tr,fmt(w)))
+          results=[]
+          for p,tr,va in validated:
+              ix=indices(p);b=fast(ix,o,h,l,u,n,p[4],p[5],p[6],.0024);s=fast(ix,o,h,l,u,n,p[4],p[5],p[6],.0039)
+              results.append(dict(policy=p,train=tr,validation=va,test=fmt(b),stress=fmt(s)))
+          summary=dict(symbol=S,generations=len(ledger),unique=len(seen),training_qualified=len(training),validation_qualified=len(validated),locked_results=results,stop_reason=reason,certified=0)
+          log('RECURSIVE_SUMMARY',summary)
+          with open('/tmp/cvp-recursive-ledger.json','w') as f:json.dump(dict(generations=ledger,summary=summary),f,indent=2)
+          PY
+      - name: Preserve generation ledger
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: recursive-ledger-${{ matrix.symbol }}
+          path: /tmp/cvp-recursive-ledger.json
+          if-no-files-found: warn
+          retention-days: 7
