@@ -1,0 +1,108 @@
+name: Public rolling strategy consistency audit
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-rolling-strategy-consistency.yml']
+permissions:
+  contents: read
+concurrency:
+  group: public-rolling-strategy-consistency
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate autonomous strategy rules and rolling net-win gates
+        run: |
+          python3 - <<'PY'
+          import json,time,urllib.request,statistics,math,collections,bisect
+          COST=.0024; STRESS=.0039
+          def data(coin,interval,ms):
+              end=int(time.time()*1000)//ms*ms-1
+              p=dict(type='candleSnapshot',req=dict(coin=coin,interval=interval,startTime=end+1-4800*ms,endTime=end))
+              req=urllib.request.Request('https://api.hyperliquid.xyz/info',data=json.dumps(p).encode(),headers={'Content-Type':'application/json'})
+              with urllib.request.urlopen(req,timeout=20) as r:v=json.load(r)
+              v=sorted({int(x['t']):x for x in v if int(x['T'])<=end}.values(),key=lambda x:int(x['t']))
+              assert len(v)>=1000 and all(int(b['t'])-int(a['t'])==ms for a,b in zip(v,v[1:]))
+              return v
+          def metric(rs,cost):
+              a=[x[2]-cost for x in rs];n=len(a);w=sum(x>0 for x in a)
+              p=w/n if n else 0
+              g=sum(x for x in a if x>0);l=-sum(x for x in a if x<0)
+              eq=peak=100.;dd=0
+              for x in a: 
+                  eq*=1+x;peak=max(peak,eq);dd=max(dd,1-eq/peak)
+              z=1.96
+              lower=(p+z*z/(2*n)-z*math.sqrt(p*(1-p)/n+z*z/(4*n*n)))/(1+z*z/n) if n else None
+              return dict(n=n,win=round(p,5) if n else None,wilson_lower=round(lower,5) if n else None,net=round(eq-100,5),pf=round(g/l,5) if l else None,mean=round(statistics.mean(a)*100,6) if a else None,realized_dd=round(dd*100,5))
+          def rolling(rs,start,end,h):
+              out={}
+              for days,min_n in [(1,3),(7,20),(30,100),(90,300),(180,600),(365,1000)]:
+                  span=days*86400000
+                  if end-start<span:
+                      out[str(days)]=dict(status='INSUFFICIENT_HISTORY',windows=0);continue
+                  if h*60000*min_n>span:
+                      out[str(days)]=dict(status='INCOMPATIBLE_HOLD_AND_SAMPLE',windows=0);continue
+                  windows=covered=passed=0;worst=None
+                  for stop in range(start+span,end+1,86400000):
+                      m=metric([x for x in rs if x[0]>=stop-span and x[1]<=stop],COST)
+                      windows+=1
+                      if m['n']<min_n:continue
+                      covered+=1;worst=m['win'] if worst is None else min(worst,m['win'])
+                      passed+=m['win']>=.75 and m['net']>0 and (m['pf'] is None or m['pf']>=1.2) and m['realized_dd']<=10
+                  out[str(days)]=dict(windows=windows,covered=covered,passed=passed,worst_win=worst,status='PASS' if windows and passed==windows else 'NOT_CERTIFIED')
+              return out
+          # Original fixed conditional policies. A separate holdout is not used to select rules.
+          # Fixed expiries, no leverage above 1x, no orders, no overlapping positions.
+          results=[];configs=0
+          for coin in ('BTC','ETH','SOL'):
+              for interval,mins,holds in [('1m',1,(1,5,15,30,60)),('5m',5,(1,3,6,12,24,48)),('15m',15,(1,2,4,8,16,32)),('1h',60,(1,4,8,24,72,168))]:
+                  v=data(coin,interval,mins*60000);n=len(v);c=[float(x['c']) for x in v];o=[float(x['o']) for x in v];vol=[float(x['v']) for x in v];ts=[int(x['t']) for x in v]
+                  ret=[0]+[c[i]/c[i-1]-1 for i in range(1,n)]
+                  states={}
+                  for i in range(30,n):
+                      f=c[i]/c[i-3]-1;s=c[i]/c[i-24]-1
+                      noise=statistics.mean(abs(x) for x in ret[i-24:i])
+                      states[i]=(f>0,s>0,vol[i]>=1.5*statistics.median(vol[i-24:i]),abs(f)>=2*noise)
+                  t=int(n*.30);u=int(n*.40)
+                  for h in holds:
+                      train=range(30,t-h-2,h)
+                      def label(i):return o[i+2+h]/o[i+2]-1
+                      opts=[]
+                      for fields in [(0,),(1,),(0,1),(0,2),(0,3),(0,1,2),(0,1,3)]:
+                          bins=collections.defaultdict(list)
+                          for i in train:bins[tuple(states[i][k] for k in fields)].append(label(i))
+                          for threshold in (.60,.70,.75):
+                              configs+=1;policy={}
+                              for key,rs in bins.items():
+                                  if len(rs)<20:continue
+                                  for d in (1,-1):
+                                      a=[d*r-STRESS for r in rs];p=sum(x>0 for x in a)/len(a)
+                                      if p>=threshold and statistics.mean(a)>0:policy[key]=d
+                              def replay(lo,hi):
+                                  out=[];i=lo
+                                  while i+2+h<hi:
+                                      d=policy.get(tuple(states[i][k] for k in fields),0)
+                                      if d:out.append((ts[i+2],ts[i+2+h],d*label(i)));i=i+2+h
+                                      else:i+=1
+                                  return out
+                              vr=replay(t,u);m=metric(vr,STRESS)
+                              if m['n']>=5:opts.append((m['net'],fields,threshold,dict(policy),m))
+                      if not opts:
+                          results.append(dict(coin=coin,interval=interval,hold=h*mins,status='NO_VALIDATION_TRADES'));continue
+                      _,fields,threshold,policy,m=max(opts,key=lambda x:(x[4]['n']>=20 and x[4]['win']>=.75 and x[4]['net']>0,x[0]))
+                      rr=[];i=u
+                      while i+2+h<n:
+                          d=policy.get(tuple(states[i][k] for k in fields),0)
+                          if d:rr.append((ts[i+2],ts[i+2+h],d*label(i)));i=i+2+h
+                          else:i+=1
+                      test=metric(rr,COST);stress=metric(rr,STRESS)
+                      roll=rolling(rr,ts[u],ts[-1],h*mins)
+                      row=dict(coin=coin,interval=interval,hold=h*mins,fields=fields,threshold=threshold,validation=m,test=test,stress=stress,rolling=roll,test_days=round((ts[-1]-ts[u])/86400000,2),status='DIAGNOSTIC_ONLY')
+                      results.append(row);print('ROLLING_RESULT',json.dumps(row),flush=True)
+                  time.sleep(1)
+          evaluated=[x for x in results if 'test' in x]
+          passed=[x for x in evaluated if x['test']['n']>=100 and x['test']['win']>=.75 and x['stress']['net']>0 and all(x['rolling'][d]['status']=='PASS' for d in ('1','7','30'))]
+          print('ROLLING_SUMMARY',json.dumps(dict(cases=len(results),configurations=configs,evaluated=len(evaluated),historical_75_min20=sum(x['test']['n']>=20 and x['test']['win']>=.75 and x['test']['net']>0 for x in evaluated),rolling_1_7_30_pass=len(passed),best=sorted(evaluated,key=lambda x:(x['test']['n']>=20,x['test']['net']),reverse=True)[:3],certified=0)),flush=True)
+          PY
