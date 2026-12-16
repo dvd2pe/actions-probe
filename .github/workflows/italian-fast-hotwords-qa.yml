@@ -1,0 +1,82 @@
+name: Italian ASR low-latency vocabulary challengers
+on:
+  push:
+    branches: ['qa/italian-audio-cvp']
+    paths: ['.github/workflows/italian-fast-hotwords-qa.yml']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        model: [base-hotwords, small-hotwords, small-fast-hotwords]
+    env:
+      ASR_MODEL: ${{ matrix.model }}
+      OMP_NUM_THREADS: '4'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+    steps:
+      - name: Install local TTS and ASR
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg unzip
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install 'piper-tts==1.3.0' faster-whisper==1.2.1
+          if [[ "$ASR_MODEL" == vosk ]]; then
+            curl -fsSL --max-filesize 62914560 --max-time 120 https://alphacephei.com/vosk/models/vosk-model-small-it-0.22.zip -o "$RUNNER_TEMP/model.zip"
+            echo "9ec65e75861d1c6c2e457cccd932705340dcdf233f5b239f00733b4de0bf3267  $RUNNER_TEMP/model.zip" | sha256sum -c
+            unzip -q "$RUNNER_TEMP/model.zip" -d "$RUNNER_TEMP"
+          fi
+      - name: Compare neural synthetic voices, with noise and negative controls
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" - <<'PY'
+          import json,os,subprocess,wave,time,re,statistics,hashlib
+          import numpy as np
+          from pathlib import Path
+          from huggingface_hub import hf_hub_download
+          from piper import PiperVoice
+          root=Path(os.environ['RUNNER_TEMP']); kind=os.environ['ASR_MODEL']
+          if kind=='vosk':
+              from vosk import Model,KaldiRecognizer,SetLogLevel
+              SetLogLevel(-1); model=Model(str(root/'vosk-model-small-it-0.22'))
+              def recognize(audio):
+                  rec=KaldiRecognizer(model,16000); parts=[]
+                  for i in range(0,len(audio),3200):
+                      if rec.AcceptWaveform(audio[i:i+3200]): parts.append(json.loads(rec.Result())['text'])
+                  parts.append(json.loads(rec.FinalResult())['text'])
+                  return ' '.join(x for x in parts if x)
+          else:
+              from faster_whisper import WhisperModel
+              model=WhisperModel(kind.split('-')[0],device='cpu',compute_type='int8',cpu_threads=4,num_workers=1)
+              def recognize(audio):
+                  samples=np.frombuffer(audio,dtype='<i2').astype(np.float32)/32768
+                  seg,_=model.transcribe(samples,language='it',beam_size=1 if kind=='small-fast-hotwords' else 5,temperature=0,condition_on_previous_text=False,without_timestamps=True,max_new_tokens=64,hotwords='Ehi, stop tutti, pausa, aggiornami, ciclo verde, conferma' if kind.endswith('-hotwords') else None)
+                  return ' '.join(s.text for s in seg)
+          positives=['ehi','ehi stop tutti','ehi pausa','ehi aggiornami','ehi ciclo verde','conferma tre']
+          negatives=['lei ha detto ehi stop tutti','ehi non fermare tutto','ehi pausa no continua','non confermare tre','vorrei una pausa','stop tutti','il treno parte alle cinque','la musica è bella']
+          revision='ff43c1e79f98a765202dcfb03710851f9ec4ff2e'
+          rows=[]; rng=np.random.default_rng(42)
+          def norm(s):return re.sub(r'[^\w\s]','',s.lower()).strip()
+          for voice in ['paola/medium','riccardo/x_low']:
+              stem='it_IT-'+voice.replace('/','-'); prefix='it/it_IT/'+voice+'/'+stem+'.onnx'
+              modelpath=hf_hub_download('rhasspy/piper-voices',prefix,revision=revision)
+              config=hf_hub_download('rhasspy/piper-voices',prefix+'.json',revision=revision)
+              tts=PiperVoice.load(modelpath,config_path=config)
+              for target in positives+negatives:
+                  raw=root/'raw.wav'; pcm=root/'pcm.wav'
+                  with wave.open(str(raw),'wb') as f:tts.synthesize_wav(target,f)
+                  subprocess.run(['ffmpeg','-y','-loglevel','error','-i',str(raw),'-ac','1','-ar','16000','-c:a','pcm_s16le',str(pcm)],check=True)
+                  with wave.open(str(pcm),'rb') as f:samples=np.frombuffer(f.readframes(f.getnframes()),dtype='<i2').astype(np.float32)
+                  for noise in [0,20]:
+                      a=samples.copy()
+                      if noise:a+=rng.normal(0,max(1,np.sqrt(np.mean(a*a)))/(10**(noise/20)),a.shape)
+                      audio=np.clip(a,-32768,32767).astype('<i2').tobytes()
+                      t=time.monotonic(); heard=norm(recognize(audio))
+                      rows.append(dict(voice=voice,target=target,noise_snr_db=noise or None,heard=heard,positive=target in positives,exact=heard==target,false_command=target in negatives and heard in positives,ms=round((time.monotonic()-t)*1000)))
+          p=[x for x in rows if x['positive']]; n=[x for x in rows if not x['positive']]
+          print(json.dumps(dict(scope='neural_synthetic_not_human',model=kind,positive_exact=sum(x['exact'] for x in p),positive_total=len(p),false_command=sum(x['false_command'] for x in n),negative_total=len(n),median_ms=statistics.median(x['ms'] for x in rows),rows=rows),ensure_ascii=False))
+          assert len(rows)==56
+          PY
