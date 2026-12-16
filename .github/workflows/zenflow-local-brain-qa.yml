@@ -1,0 +1,39 @@
+name: Zenflow public local brain compatibility QA
+on:
+  push:
+    branches: ['qa/italian-audio-cvp']
+    paths: ['.github/workflows/zenflow-local-brain-qa.yml']
+permissions:
+  contents: read
+jobs:
+  upstream:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Fetch pinned public Zenflow source
+        run: |
+          set -euo pipefail
+          git init "$RUNNER_TEMP/zenflow"
+          git -C "$RUNNER_TEMP/zenflow" remote add origin https://github.com/zendev-sh/zenflow.git
+          git -C "$RUNNER_TEMP/zenflow" fetch --depth 1 origin 3dcb3bc2d6dc7a31a47afe32a82673afb00769a3
+          git -C "$RUNNER_TEMP/zenflow" checkout --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/zenflow" rev-parse HEAD)" = 3dcb3bc2d6dc7a31a47afe32a82673afb00769a3
+      - name: Compile and run upstream CLI and loop tests without credentials
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/zenflow"
+          unset OPENAI_API_KEY ANTHROPIC_API_KEY GEMINI_API_KEY OPENROUTER_API_KEY COMPAT_API_KEY
+          export COMPAT_BASE_URL=http://127.0.0.1:8080/v1
+          export GOTOOLCHAIN=auto
+          go version
+          go test ./cmd/zenflow ./internal/exec -run 'Test.*(Provider|Model|Loop|Permission|Validate)' -count=1 -json > "$RUNNER_TEMP/zenflow-qa.jsonl"
+          python3 - <<'PY'
+          import json,os
+          p=os.path.join(os.environ['RUNNER_TEMP'],'zenflow-qa.jsonl')
+          rows=[json.loads(line) for line in open(p)]
+          passed=[r for r in rows if r.get('Action')=='pass' and r.get('Test')]
+          assert passed, 'No selected tests executed'
+          print(json.dumps({'scope':'upstream_unit_tests_not_glm_inference','passed':len(passed),'packages':sorted(set(r['Package'] for r in passed))}))
+          PY
+          go build -o "$RUNNER_TEMP/zenflow-bin" ./cmd/zenflow
+          "$RUNNER_TEMP/zenflow-bin" --help
