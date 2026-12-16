@@ -24,10 +24,30 @@ jobs:
         run: |
           set -euo pipefail
           sdkmanager --install 'platform-tools' 'emulator' 'system-images;android-35;google_apis;x86_64'
-          echo no | avdmanager create avd --force --name voice-qa --package 'system-images;android-35;google_apis;x86_64'
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avds"
+          mkdir -p "$ANDROID_AVD_HOME"
+          printf 'no\n' > "$RUNNER_TEMP/avd-answer"
+          avdmanager create avd --force --name voice-qa --package 'system-images;android-35;google_apis;x86_64' --abi x86_64 --path "$ANDROID_AVD_HOME/voice-qa.avd" < "$RUNNER_TEMP/avd-answer"
+          test -s "$ANDROID_AVD_HOME/voice-qa.ini"
+          test -s "$ANDROID_AVD_HOME/voice-qa.avd/config.ini"
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx voice-qa
           "$ANDROID_HOME/emulator/emulator" -avd voice-qa -no-window -no-snapshot -no-boot-anim -gpu swiftshader_indirect > "$RUNNER_TEMP/emulator.log" 2>&1 &
           trap 'adb emu kill || true; tail -30 "$RUNNER_TEMP/emulator.log"' EXIT
-          timeout 240 adb wait-for-device
+          pid=$!
+          for attempt in $(seq 1 60); do
+            kill -0 "$pid" || { echo EMULATOR_EXITED; exit 1; }
+            if adb devices | grep -q '^emulator-.*device
+          timeout 240 bash -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 2; done'
+          adb shell input keyevent 224
+          adb shell input keyevent 223
+          timeout 30 bash -c 'until adb shell dumpsys power | grep -q "mWakefulness=Asleep"; do sleep 1; done'
+          adb shell getprop ro.product.cpu.abi
+          adb shell dumpsys power | grep -E 'mWakefulness=|Display Power: state='
+          echo ANDROID_EMULATOR_SCREEN_OFF_CAPABILITY_PASS_NOT_PRODUCT_QA
+; then break; fi
+            sleep 2
+          done
+          timeout 10 adb wait-for-device
           timeout 240 bash -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 2; done'
           adb shell input keyevent 224
           adb shell input keyevent 223
