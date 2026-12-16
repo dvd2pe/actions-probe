@@ -1,0 +1,37 @@
+name: Freefall and OpenSkydive core QA
+on:
+  push:
+    branches: ['qa/italian-audio-cvp']
+    paths: ['.github/workflows/voice-engine-upstream-qa.yml']
+permissions:
+  contents: read
+jobs:
+  freefall:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Fetch and test pinned public Freefall core
+        run: |
+          set -euo pipefail
+          git init "$RUNNER_TEMP/freefall"
+          git -C "$RUNNER_TEMP/freefall" remote add origin https://github.com/walidboulanouar/freefall.git
+          git -C "$RUNNER_TEMP/freefall" fetch --depth 1 origin 2c67a77efcbe2b9241bc88e3819b78595f016530
+          git -C "$RUNNER_TEMP/freefall" checkout --detach FETCH_HEAD
+          cd "$RUNNER_TEMP/freefall"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --disable-pip-version-check '.[dev]'
+          "$RUNNER_TEMP/venv/bin/python" -m pytest -o addopts= tests/test_early_stt.py tests/test_local_decider.py tests/test_local_speech.py tests/test_instant.py tests/test_decide_malformed.py
+  skydive:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Fetch pinned public OpenSkydive core
+        run: |
+          set -euo pipefail
+          git init "$RUNNER_TEMP/skydive"
+          git -C "$RUNNER_TEMP/skydive" remote add origin https://github.com/Valen-Team/open-skydive.git
+          git -C "$RUNNER_TEMP/skydive" fetch --depth 1 origin cc2df15feb91a208e3a26856192dd4387dd3fad4
+          git -C "$RUNNER_TEMP/skydive" checkout --detach FETCH_HEAD
+          cd "$RUNNER_TEMP/skydive"
+          npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+          node --test tests/voice-intent.test.mjs tests/voice-flow.test.mjs tests/dual-brain.test.mjs tests/goal-check.test.mjs tests/revalidate.test.mjs tests/action-stream.test.mjs
