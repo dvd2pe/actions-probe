@@ -598,6 +598,43 @@ jobs:
           router['scope']='overlapping exploratory paper model observations; hypothetical low fee; no independent trades'
           row['researchRouter']=router
           print('CVP_RESEARCH_ROUTER',router['status'],router['nextTask'],'OBSERVATIONS',router['executedTask']['total'],flush=True)
+          # Measure the actual economic goal separately from research throughput.
+          # The existing private certification gates remain authoritative and unchanged.
+          def goal_progress(state,summary,audit):
+              gates={g['id']:g for g in state['gates']}
+              if set(gates)!={'hourly_loop','live_worker','winners','profit75','profit90','tenX'}:raise ValueError('GOAL_GATE_IDS')
+              if state['rules']['realEUR']!=0 or state['mode']!='PAPER_ONLY':raise ValueError('GOAL_PAPER_ONLY')
+              v=gates['tenX']['value'];target=gates['tenX']['target']
+              if type(v) not in (int,float) or type(target) not in (int,float) or not math.isfinite(v) or not math.isfinite(target) or v<0 or target<=0:raise ValueError('GOAL_CAPITAL')
+              n=gates['winners'].get('value',0)
+              if type(n) is not int or n<0:raise ValueError('GOAL_WINNERS')
+              arms=summary['arms'];ctrl=arms['control'];sup=arms['supervisor_v4']
+              quality=audit['validPairsInWindow']/max(1,audit['expectedPairsInWindow'])
+              # Diagnostic observations overlap; never count them as independent trades.
+              blockers=[g['id'] for g in gates.values() if g['status']!='GREEN']
+              next_tasks=[]
+              if quality<1:next_tasks.append('VALIDATE_FRESH_FEED_AND_QUOTE_COVERAGE')
+              if gates['winners']['status']!='GREEN' or n==0:next_tasks.append('QUALIFY_NEW_CANDIDATES_ON_FRESH_PROSPECTIVE_DATA')
+              if gates['profit75']['status']!='GREEN' or gates['profit90']['status']!='GREEN':next_tasks.append('COLLECT_INDEPENDENT_FROZEN_CHAMPION_OUTCOMES')
+              if gates['tenX']['status']!='GREEN':next_tasks.append('VALIDATE_NET_VIRTUAL_EQUITY')
+              return {'protocol':'CVP_GOAL_DISTANCE_V1','scope':'READ_ONLY_CERTIFICATION_GATE_AUDIT','officialVirtualEUR':v,'targetVirtualEUR':target,'remainingEUR':max(0,target-v),'certifiedWinners':n,'openGates':blockers,'feedValidFraction':quality,'lastExploratoryControlCloses':ctrl['closed'],'lastExploratoryControlPositive':ctrl['positive'],'lastExploratorySupervisorCloses':sup['closed'],'lastExploratorySupervisorPositive':sup['positive'],'economicEtaSeconds':None,'etaReason':'CERTIFIED_RETURN_TRAJECTORY_NOT_AVAILABLE','recommendedNextValidation':next_tasks,'realEUR':0,'noPromotion':True}
+          def goal_progress_checks():
+              ids=['hourly_loop','live_worker','winners','profit75','profit90','tenX']
+              fake={'mode':'PAPER_ONLY','rules':{'realEUR':0},'gates':[{'id':k,'status':'RED'} for k in ids]}
+              fake['gates'][-1].update(value=100,target=1000);fake['gates'][2]['value']=0
+              demo={'arms':{'control':{'closed':3,'positive':0},'supervisor_v4':{'closed':0,'positive':0}}}
+              g=goal_progress(fake,demo,{'validPairsInWindow':27,'expectedPairsInWindow':36})
+              assert g['remainingEUR']==900 and g['economicEtaSeconds'] is None and g['certifiedWinners']==0
+              assert len(g['openGates'])==6 and g['feedValidFraction']==.75 and len(g['recommendedNextValidation'])==4
+              demo['arms']['control']['positive']=3
+              assert goal_progress(fake,demo,{'validPairsInWindow':36,'expectedPairsInWindow':36})['certifiedWinners']==0
+              fake['rules']['realEUR']=1
+              try:goal_progress(fake,demo,{'validPairsInWindow':36,'expectedPairsInWindow':36});raise AssertionError('REAL_CAPITAL_ALLOWED')
+              except ValueError:pass
+              return 4
+          goal_checks=goal_progress_checks()
+          row['goalProgress']=goal_progress(s,row['summary'],row['adaptiveAudit'])
+          row['goalProgress']['checks']=goal_checks
           try:
               if len(encode(row))>350000:fail('SETTLEMENT_MANIFEST_OVERSIZE')
               put(p,row,frozen_sha)
@@ -611,6 +648,7 @@ jobs:
                   s['poll']['adaptiveResearch']={'protocol':research_protocol,'hop':int(hop),'evidence':p,'selected':selected_research,'horizonSeconds':horizon,'nextSelectionForSameHorizon':row['adaptiveResearch']['nextSelectionForSameHorizon'],'noPromotion':True}
                   s['poll']['supervisor']={'protocol':sup_protocol,'hop':int(hop),'evidence':p,'planner':'DETERMINISTIC_BOUNDED','selected':sup_selected,'nextForSameHorizon':row['supervisor']['nextForSameHorizon'],'noPromotion':True,'realEUR':0,'extraBudgetEUR':0}
                   s['poll']['researchRouter']={'hop':int(hop),'evidence':p,'status':router['status'],'nextTask':router['nextTask'],'noPromotion':True,'executedTask':router['executedTask']}
+                  s['poll']['goalProgress']=dict(goal_progress(s,row['summary'],row['adaptiveAudit']),hop=int(hop),evidence=p,checks=goal_checks)
                   s['poll']['lastHeartbeat']=stamp(now())
                   put(ledger,s,sha)
                   break
