@@ -66,7 +66,7 @@ jobs:
                   return x['sha'],r
               def load(p,optional=False):
                   sha,r=raw(p,optional);return sha,json.loads(r) if r is not None else None
-              for path,name,expected in [(omega+'decentralized_supervisor.py','decentralized_supervisor.py','a793b8a943e2439561572f6cc09f9141662caaa9'),(inst+'finance_reconciler_v6.py','finance_reconciler.py','726dcbf86eae266d957101644283eab15902cd2a'),(inst+'wallclock_diagnostics_v1.py','wallclock_diagnostics.py','88b03727cc5e4f84fa2ff818d77620ebc94f2951'),(inst+'timing_tournament_v1.py','timing_tournament.py','078b36c0abf4f241a70818d970eddb5fac7358ed'),(inst+'finance_decision_v1.py','finance_decision.py','4b582ff5cc73044d0f417067f7d7b580d4913466')]:
+              for path,name,expected in [(omega+'decentralized_supervisor.py','decentralized_supervisor.py','a793b8a943e2439561572f6cc09f9141662caaa9'),(inst+'finance_reconciler_v7.py','finance_reconciler.py','d6c6c37f99fa60629d973825d442f3b9dd332a1c'),(inst+'wallclock_diagnostics_v1.py','wallclock_diagnostics.py','88b03727cc5e4f84fa2ff818d77620ebc94f2951'),(inst+'timing_tournament_v1.py','timing_tournament.py','078b36c0abf4f241a70818d970eddb5fac7358ed'),(inst+'finance_decision_v1.py','finance_decision.py','4b582ff5cc73044d0f417067f7d7b580d4913466')]:
                   sha,r=raw(path);assert sha==expected;(d/name).write_bytes(r)
               sh,shadow=load(inst+'ledger.json');st,steering=load(inst+'steering.json');old,prior=load(inst+'operational-ledger.json',True)
               mb,market=load(ledger);rb,research=load(relay+'renewal-state.json');pb,proof=load(relay+'one-shot-ten-batch-proof.json')
@@ -145,7 +145,20 @@ jobs:
               fj=api(pub,'/actions/runs/'+fresh_audit['run']+'/jobs',gh)['jobs']
               assert all(any(j['name']==n and j['conclusion']=='success' for j in fj) for n in ('screen','audit'))
               fresh=dict(audit=fresh_audit,auditBlob=fresh_audit_blob,receipt=fresh_receipt,receiptBlob=fresh_receipt_blob)
-              data=dict(shadow=shadow,steering=steering,prior=prior,market=market,research=research,proof=proof,chain=chain,priority=priority,now=dt.datetime.now(dt.timezone.utc).isoformat(),newDecisionInputs=decision_inputs,completionTimes=completed_times,freshResearch=fresh)
+              ga,gaudit=load(inst+'research/glm-training-50078173335-audit.json')
+              gr,greceipt=load(inst+'research/glm-training-50078638548.json')
+              gm,gmodel=load(inst+'research/glm-public-hypothesis-50078173335.json')
+              assert (ga,gr,gm)==('55a4b6c24ae9df90d269d69092c98884ba3000c8','fa7da6015a68063b2b10a6ae24ef854f87e5eb0a','0478b41a445a180a1972e9762159c9ac549baac6')
+              training_run=api(pub,'/actions/runs/50078638548',gh)
+              assert training_run['status']=='completed' and training_run['conclusion']=='success' and training_run['run_attempt']==1
+              assert training_run['head_repository']['full_name']==pub and training_run['head_branch']=='public-feed-recursion-test' and training_run['path']=='.github/workflows/cvp-omega-glm-hypothesis-training.yml' and training_run['head_sha']=='a1e618ed54b2ab16e66e904c65bd09e9bc0de9c1'
+              gj=api(pub,'/actions/runs/50078638548/jobs',gh)['jobs']
+              assert all(any(j['name']==n and j['conclusion']=='success' for j in gj) for n in ('screen','audit'))
+              model_repo='dvd2pe/universal-ai-game-studio';model_run=api(model_repo,'/actions/runs/50078173335')
+              assert model_run['status']=='completed' and model_run['conclusion']=='success' and model_run['run_attempt']==1 and model_run['head_repository']['full_name']==model_repo and model_run['head_sha']=='e2a55f3e153a112b68ff18e28c895f1065a535ed'
+              assert model_run['path']=='.github/workflows/cvp-public-hypothesis-once.yml'
+              glm_training=dict(audit=gaudit,auditBlob=ga,receipt=greceipt,receiptBlob=gr,model=gmodel,modelBlob=gm)
+              data=dict(shadow=shadow,steering=steering,prior=prior,market=market,research=research,proof=proof,chain=chain,priority=priority,now=dt.datetime.now(dt.timezone.utc).isoformat(),newDecisionInputs=decision_inputs,completionTimes=completed_times,freshResearch=fresh,glmTraining=glm_training)
               (d/'input.json').write_text(json.dumps(data,allow_nan=False))
               (d/'meta.json').write_text(json.dumps(dict(shadow=sh,steering=st,prior=old,market=mb,research=rb,proof=pb)))
               print('OMEGA_FINANCE_INPUTS_VERIFIED')
