@@ -43,4 +43,19 @@ jobs:
           assert 'recovery:\n' in f and 'CVP_RECOVERY_LIMIT_REACHED' in f
           assert "('STOP','DONE','PAUSE')" in source
           print('SUPERVISOR_SMOKE_PASS',checks+7,'CANDIDATES_COVERED',len(seen),'SYNTHETIC_GENERATIONS',12,'REAL_EUR',0)
+          # Exercise the exact research router without any private credentials.
+          router_names={'route_research','counterfactual_audit','router_checks'}
+          nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in router_names]
+          exec(compile(ast.Module(body=nodes,type_ignores=[]),'research_router','exec'),env)
+          checks=env['router_checks']()
+          markets=['BTCUSDT','ETHUSDT','SOLUSDT']
+          opt={'schema':'CVP_OPTUNA_AUDIT_V1','run':49956722828,'realEUR':0,'reports':[{'tag':'OPTUNA_RESULT','symbol':m,'method':k,'trials':120,'unique':100,'qualified':0,'seconds':.2,'certified':False} for m in markets for k in ('random','tpe')]}
+          full={'schema':'CVP_EXHAUSTIVE_AUDIT_V1','run':49957135381,'realEUR':0,'reports':[{'symbol':m,'evaluated':4000,'unique':4000,'qualified':0,'seconds':.4,'certified':False} for m in markets]}
+          result=env['route_research'](opt,full)
+          assert result['evaluated']==12000 and not result['repeatIdenticalSearch'] and result['qualified']==0
+          try:env['route_research'](opt,dict(full,realEUR=1));raise AssertionError('UNAUTHORIZED_SCOPE')
+          except ValueError:pass
+          try:env['route_research'](opt,dict(full,reports=full['reports'][:2]));raise AssertionError('INCOMPLETE_COVERAGE')
+          except ValueError:pass
+          print('RESEARCH_ROUTER_SMOKE_PASS',checks+3)
           PY
