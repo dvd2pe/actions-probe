@@ -75,7 +75,18 @@ jobs:
               state_blob=fetch('renewal-state.json','renewal-state.json');control_blob=fetch('control.json','control.json')
               s=json.loads((d/'renewal-state.json').read_text());c=json.loads((d/'control.json').read_text())
               assert s['realEUR']==0 and s['certified'] is False and c['paperOnly'] is True
-              active=s['status']=='CANDIDATE_REQUIRES_PROSPECTIVE' and c['paused'] is False
+              omega=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/decentralized-omega-v1/instances/finance/'
+              def omega_read(name):
+                  x=get('/contents/'+urllib.parse.quote(omega+name,safe='/')+'?ref='+urllib.parse.quote(ref,safe='/'))
+                  return x['sha'],json.loads(base64.b64decode(x['content']))
+              authority_blob,authority=omega_read('authority.json');steering_blob,steering=omega_read('steering.json')
+              assert authority_blob=='47262973ec9227e0e1c8d3e698c01cfb526fc9e0'
+              assert authority['project']=='finance' and authority['paperOnly'] is True and authority['realEUR']==0 and authority['newDispatchAuthority'] is False
+              assert os.environ['GITHUB_REPOSITORY']==authority['allowedRepository'] and os.environ['GITHUB_REF']=='refs/heads/'+authority['allowedBranch']
+              assert '.github/workflows/cvp-private-prospective.yml' in authority['executors']
+              assert steering['schema']=='CVP_PROJECT_STEERING_V1' and steering['project']=='finance' and type(steering['revision']) is int and steering['revision']>=1 and type(steering['paused']) is bool
+              print('OMEGA_FINANCE_PROSPECTIVE_AUTHORITY_PASS')
+              active=s['status']=='CANDIDATE_REQUIRES_PROSPECTIVE' and c['paused'] is False and (os.environ['CVP_STAGE']=='audit' or not steering['paused'])
               with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('active='+str(active).lower()+'\n')
               if active:
                   rid=s['parent'];assert re.fullmatch('[0-9]{1,20}',rid)
@@ -234,7 +245,18 @@ jobs:
               state_blob=fetch('renewal-state.json','renewal-state.json');control_blob=fetch('control.json','control.json')
               s=json.loads((d/'renewal-state.json').read_text());c=json.loads((d/'control.json').read_text())
               assert s['realEUR']==0 and s['certified'] is False and c['paperOnly'] is True
-              active=s['status']=='CANDIDATE_REQUIRES_PROSPECTIVE' and c['paused'] is False
+              omega=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/decentralized-omega-v1/instances/finance/'
+              def omega_read(name):
+                  x=get('/contents/'+urllib.parse.quote(omega+name,safe='/')+'?ref='+urllib.parse.quote(ref,safe='/'))
+                  return x['sha'],json.loads(base64.b64decode(x['content']))
+              authority_blob,authority=omega_read('authority.json');steering_blob,steering=omega_read('steering.json')
+              assert authority_blob=='47262973ec9227e0e1c8d3e698c01cfb526fc9e0'
+              assert authority['project']=='finance' and authority['paperOnly'] is True and authority['realEUR']==0 and authority['newDispatchAuthority'] is False
+              assert os.environ['GITHUB_REPOSITORY']==authority['allowedRepository'] and os.environ['GITHUB_REF']=='refs/heads/'+authority['allowedBranch']
+              assert '.github/workflows/cvp-private-prospective.yml' in authority['executors']
+              assert steering['schema']=='CVP_PROJECT_STEERING_V1' and steering['project']=='finance' and type(steering['revision']) is int and steering['revision']>=1 and type(steering['paused']) is bool
+              print('OMEGA_FINANCE_PROSPECTIVE_AUTHORITY_PASS')
+              active=s['status']=='CANDIDATE_REQUIRES_PROSPECTIVE' and c['paused'] is False and (os.environ['CVP_STAGE']=='audit' or not steering['paused'])
               with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('active='+str(active).lower()+'\n')
               if active:
                   rid=s['parent'];assert re.fullmatch('[0-9]{1,20}',rid)
