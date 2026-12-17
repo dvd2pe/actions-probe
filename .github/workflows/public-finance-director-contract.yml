@@ -1,0 +1,76 @@
+name: CVP public finance director contract QA
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-finance-director-contract.yml']
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Fetch actual public research ledger and exercise fail-closed planner boundary
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/contents/.cvp/finance-public-ledger.json?ref=lab/public-prediction-controls" > /tmp/ledger.json
+          python3 - <<'PY'
+          import base64,copy,hashlib,itertools,json,os
+          e=json.load(open('/tmp/ledger.json'))
+          ledger=json.loads(base64.b64decode(e['content']))
+          assert ledger['scope']=='PUBLIC_MARKET_RESEARCH_ONLY' and ledger['certified']==ledger['real_orders']==0
+          assert len(ledger['records'])>=5
+          def digest(x):return hashlib.sha256(json.dumps(x,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
+          # A small, typed proposal grammar. No executable code, free-form URLs,
+          # commands, credentials, actual trading or model-supplied certification.
+          grammar={'feature':('ret1','ret5','volume5','vol10','range5'),
+                   'transform':('rank','zscore','difference'),
+                   'pair':('none','ret5','volume5'),
+                   'direction':('positive','negative'),
+                   'hold_hours':(6,24,48)}
+          allowed={'version','ledger_digest','action','hypothesis'}
+          def validate(p,l,used):
+              if type(p) is not dict or set(p)!=allowed:raise ValueError('SCHEMA')
+              if type(p['version']) is not int or p['version']!=1:raise ValueError('VERSION')
+              if p['ledger_digest']!=digest(l):raise ValueError('STALE_LEDGER')
+              if p['action']!='SCREEN_PUBLIC_PAPER_ONLY':raise ValueError('ACTION')
+              h=p['hypothesis']
+              if type(h) is not dict or set(h)!=set(grammar):raise ValueError('HYPOTHESIS_SCHEMA')
+              for k,v in h.items():
+                  if type(v) is not type(grammar[k][0]) or v not in grammar[k]:raise ValueError('GRAMMAR')
+              if h['feature']==h['pair']:raise ValueError('SELF_PAIR')
+              key=digest(dict(dataset=l['dataset_sha256'],hypothesis=h))
+              if key in used:raise ValueError('DUPLICATE')
+              return key
+          h=dict(feature='ret1',transform='zscore',pair='volume5',direction='negative',hold_hours=24)
+          p=dict(version=1,ledger_digest=digest(ledger),action='SCREEN_PUBLIC_PAPER_ONLY',hypothesis=h)
+          key=validate(p,ledger,set())
+          tests=0
+          def reject(q,l=ledger,used=None):
+              global tests
+              try:validate(q,l,used or set())
+              except ValueError:tests+=1;return
+              raise AssertionError('unsafe proposal accepted')
+          for k,v in [('action','TRADE_REAL'),('action','EXEC_SHELL'),('version',True),('ledger_digest','old'),('budget_usd',1),('certified',True),('url','https://example.com')]:
+              q=copy.deepcopy(p);q[k]=v;reject(q)
+          for k,v in [('feature','eval'),('transform','__import__'),('pair','ret1'),('hold_hours',True),('hold_hours',2400),('direction','short_real')]:
+              q=copy.deepcopy(p);q['hypothesis'][k]=v;reject(q)
+          reject(p,used={key})
+          changed=copy.deepcopy(ledger);changed['records'].append(dict(family='fixture',run='fixture'));reject(p,changed)
+          # Exercise bounded grammar with no model or external inference.
+          keys=set()
+          for values in itertools.product(*grammar.values()):
+              candidate=dict(p,hypothesis=dict(zip(grammar,values)))
+              try:k=validate(candidate,ledger,keys)
+              except ValueError:continue
+              keys.add(k)
+          assert tests==15 and len(keys)==234,(tests,len(keys))
+          # GLM inference remains blocked unless spending and provenance are independently verified.
+          def may_dispatch_gpu(evidence):
+              return evidence.get('hard_spend_limit_verified') is True and evidence.get('zero_additional_spend_guaranteed') is True and evidence.get('provider')=='modal-self-hosted' and evidence.get('model')=='GLM-5.3-Flash'
+          assert not may_dispatch_gpu(dict(provider='modal-self-hosted',model='GLM-5.3-Flash',hard_spend_limit_verified=False))
+          assert not may_dispatch_gpu(dict(hard_spend_limit_verified=True,provider='modal-self-hosted',model='GLM-5.3-Flash'))
+          print('FINANCE_DIRECTOR_CONTRACT_PASS',json.dumps(dict(negative_cases=tests,unique_typed_hypotheses=len(keys),ledger_records=len(ledger['records']),ledger_digest=digest(ledger),gpu_dispatch=False,glm_inference=False,executed_hypotheses=0,certified=0,scope='CONTRACT_QA_ONLY')),flush=True)
+          PY
