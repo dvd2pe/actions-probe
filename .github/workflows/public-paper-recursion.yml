@@ -316,6 +316,28 @@ jobs:
               if prior_sup.get('protocol')!=sup_protocol or prior_sup.get('status')!='SETTLED_EXPLORATORY':fail('SUPERVISOR_CHECKPOINT')
               sup_counts=sup_validate(prior_sup['counts'])
           sup_selected=sup_select(sup_counts,horizon)
+          # Pinned Finance decision contract uses the existing strategy and real prior observations.
+          # A failed adapter falls back to the existing selection, preserving the paper recursion.
+          omega_decision=None
+          omega_decision_status='BASELINE_FALLBACK'
+          try:
+              import pathlib,tempfile,subprocess
+              source=api('/contents/'+urllib.parse.quote(omega_root+'finance_decision_v1.py',safe='/')+'?ref='+urllib.parse.quote(ref,safe=''))
+              code=base64.b64decode(source['content'])
+              assert source['sha']==hashlib.sha1(b'blob '+str(len(code)).encode()+b'\0'+code).hexdigest()=='4b582ff5cc73044d0f417067f7d7b580d4913466'
+              decision_input=dict(hop=int(hop),parent=parent,horizon=horizon,counts=sup_counts,validPairs=proof['summary']['validPairs'],steeringRevision=steering['revision'],authorityBlob=authority_blob,paperOnly=True)
+              with tempfile.TemporaryDirectory(prefix='omega-finance-decision-') as tmp:
+                  script=pathlib.Path(tmp)/'decision.py';script.write_bytes(code)
+                  child=subprocess.run(['python3','-I',str(script)],input=json.dumps(decision_input,allow_nan=False),text=True,cwd=tmp,env={'PATH':os.environ['PATH'],'HOME':tmp},capture_output=True,timeout=10,check=True)
+                  candidate=json.loads(child.stdout)
+              assert candidate['schema']=='CVP_OMEGA_FINANCE_DECISION_V1' and candidate['project']=='finance'
+              assert candidate['selected']==sup_selected and candidate['hop']==int(hop) and candidate['parent']==parent
+              assert candidate['realEUR']==0 and candidate['certified'] is False and candidate['modelInvoked'] is False
+              assert candidate['authorityBlob']==authority_blob and candidate['steeringRevision']==steering['revision']
+              sup_selected=candidate['selected'];omega_decision=candidate;omega_decision_status='APPLIED_COMPATIBILITY'
+              print('OMEGA_FINANCE_DECISION_APPLIED')
+          except Exception:
+              print('OMEGA_FINANCE_DECISION_FALLBACK')
           print('CVP_SUPERVISOR_PLAN','CHECKS',sup_checks_passed,'SLOTS',len(sup_selected),'HORIZON',horizon,flush=True)
           def entry_once(pair):
               stage='candles'
@@ -382,6 +404,8 @@ jobs:
           with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex: entries=list(ex.map(entry,pairs))
           row={'schema':'HOSTED_PAPER_BATCH_V1','status':'FROZEN','mode':'PAPER_ONLY','runId':rid,'attempt':attempt,'hop':int(hop),'parent':parent or None,'horizonSeconds':horizon,'ledgerSha':ledger_sha,'frozenAt':now(),'feePerSide':fee,'slippagePerSide':slip,'realEUR':0,'officialEURUnchanged':True,'entries':entries,'limits':'Exploratory challengers only, no winner certification, no real fills, no additive PNL.'}
           row['omegaAuthority']=omega_authority
+          row['omegaDecisionStatus']=omega_decision_status
+          if omega_decision is not None:row['omegaDecision']=omega_decision
           row['adaptiveResearch']={'protocol':research_protocol,'selected':selected_research,'horizonSeconds':horizon,'counts':counts,'syntheticChecksPassed':research_checks_passed,'selection':'LEAST_OBSERVED_WITHIN_HORIZON','noPromotion':True,'status':'FROZEN'}
           row['supervisor']={'protocol':sup_protocol,'status':'FROZEN','selected':sup_selected,'horizonSeconds':horizon,'counts':sup_counts,'syntheticChecksPassed':sup_checks_passed,'mode':'PAPER_ONLY','realEUR':0,'extraBudgetEUR':0,'planner':'DETERMINISTIC_BOUNDED','noPromotion':True,'parentEvidence':proof.get('runId')}
           row['feeScenarios']=fee_scenarios
