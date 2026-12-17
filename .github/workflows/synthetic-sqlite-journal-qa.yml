@@ -1,0 +1,72 @@
+name: Finite public SQLite transaction recovery QA
+on:
+  push:
+    branches: [lab/synthetic-cpu-comparison-20261217]
+    paths: ['.github/workflows/synthetic-sqlite-journal-qa.yml']
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Test transaction durability and revision constraints on synthetic records
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, sqlite3, subprocess, sys, tempfile, time
+          with tempfile.TemporaryDirectory() as d:
+              p=pathlib.Path(d)/"fixture.sqlite"
+              def connect():
+                  return sqlite3.connect(p, timeout=5, isolation_level=None)
+              with connect() as db:
+                  db.execute("PRAGMA journal_mode=WAL")
+                  db.execute("CREATE TABLE snapshots(revision INTEGER PRIMARY KEY, value TEXT NOT NULL, receipt TEXT UNIQUE NOT NULL)")
+                  db.execute("INSERT INTO snapshots VALUES(1,'initial','r1')")
+              writer = '''
+          import sqlite3,sys,time
+          db=sqlite3.connect(sys.argv[1],timeout=5,isolation_level=None)
+          revision=int(sys.argv[2]); receipt=sys.argv[3]; value=sys.argv[4]
+          db.execute("BEGIN IMMEDIATE")
+          try:
+              row=db.execute("SELECT revision,value FROM snapshots WHERE receipt=?",(receipt,)).fetchone()
+              if row is not None:
+                  result="DUPLICATE" if row==(revision,value) else "CONFLICT"
+              elif revision!=db.execute("SELECT max(revision)+1 FROM snapshots").fetchone()[0]:
+                  result="STALE"
+              else:
+                  db.execute("INSERT INTO snapshots VALUES(?,?,?)",(revision,value,receipt))
+                  result="COMMIT"
+              if sys.argv[5]=="interrupt":
+                  print("STAGED",flush=True);time.sleep(20)
+              db.execute("COMMIT")
+              print(result,flush=True)
+          finally:
+              db.close()
+          '''
+              def start(n,r,v,mode="normal"):
+                  return subprocess.Popen([sys.executable,"-c",writer,str(p),str(n),r,v,mode],stdout=subprocess.PIPE,text=True)
+              def finish(proc):
+                  out,_=proc.communicate(timeout=10)
+                  assert proc.returncode==0
+                  return out.strip()
+              def read():
+                  # Fresh, separate read process: no shared connection or in-memory fixture.
+                  code="import sqlite3,json,sys; c=sqlite3.connect(sys.argv[1]); print(json.dumps(c.execute('SELECT * FROM snapshots ORDER BY revision').fetchall())); assert c.execute('PRAGMA integrity_check').fetchone()==('ok',)"
+                  return json.loads(subprocess.check_output([sys.executable,"-c",code,str(p)],text=True,timeout=5))
+              t=time.monotonic()
+              before=read()
+              q=start(2,"r2","second","interrupt")
+              assert q.stdout.readline().strip()=="STAGED"
+              q.kill();q.communicate(timeout=5)
+              assert q.returncode!=0 and read()==before
+              assert finish(start(2,"r2","second"))=="COMMIT"
+              stable=read()
+              assert stable==[[1,"initial","r1"],[2,"second","r2"]]
+              assert finish(start(1,"stale","stale"))=="STALE" and read()==stable
+              assert finish(start(2,"r2","second"))=="DUPLICATE" and read()==stable
+              assert finish(start(2,"r2","different"))=="CONFLICT" and read()==stable
+              a=start(3,"r3a","third-a");b=start(3,"r3b","third-b")
+              assert sorted([finish(a),finish(b)])==["COMMIT","STALE"]
+              final=read()
+              assert len(final)==3 and [r[0] for r in final]==[1,2,3]
+              print("SYNTHETIC_SQLITE_QA "+json.dumps(dict(scope="GENERIC_SYNTHETIC_DATABASE_QA_ONLY",sqlite=sqlite3.sqlite_version,cases=dict(interrupted=True,stale=True,duplicate=True,restart=True,conflicting_receipt=True,concurrent_revision=True),rows=len(final),elapsed_seconds=time.monotonic()-t,production_cycles=0,model_calls=0,gpu_sessions=0,scientific_validation=False,persistent_service=False)),flush=True)
+          PY
