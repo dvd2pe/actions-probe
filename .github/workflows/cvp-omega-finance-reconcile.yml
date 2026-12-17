@@ -149,7 +149,11 @@ jobs:
               (d/'input.json').write_text(json.dumps(data,allow_nan=False))
               (d/'meta.json').write_text(json.dumps(dict(shadow=sh,steering=st,prior=old,market=mb,research=rb,proof=pb)))
               print('OMEGA_FINANCE_INPUTS_VERIFIED')
-          except Exception:raise SystemExit('OMEGA_FINANCE_INPUTS_BLOCKED') from None
+          except Exception as ex:
+              import traceback
+              line=traceback.extract_tb(ex.__traceback__)[-1].lineno
+              code=ex.code if isinstance(ex,urllib.error.HTTPError) else 0
+              raise SystemExit('OMEGA_FINANCE_INPUTS_BLOCKED_'+type(ex).__name__+'_LINE_'+str(line)+'_HTTP_'+str(code)) from None
           PY
       - name: Reconcile and independently replay in a credential-free process
         run: |
