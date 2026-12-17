@@ -6,6 +6,10 @@ on:
   schedule:
     - cron: '31 5 * * *'
   workflow_dispatch:
+    inputs:
+      recovery:
+        type: string
+        default: '0'
 permissions:
   contents: read
   actions: read
@@ -71,7 +75,7 @@ jobs:
               # Qualify the exact private ranking adapter, with no credential exposure to its process.
               import subprocess,tempfile,pathlib,hashlib
               with tempfile.TemporaryDirectory() as tmp:
-                  for src,dest,sha in (('composition.py','composition.py','bbb1b1159792b147c8bf080fcac68f6d6e3d2175'),('relay-v3.py','relay.py','1970d6f69f2a2a778abf825fd2ad2f285e681377')):
+                  for src,dest,sha in (('composition.py','composition.py','bbb1b1159792b147c8bf080fcac68f6d6e3d2175'),('relay-v4.py','relay.py','9b81e2f4a24b7cac4a02b76b1d76ccea8c6a9c29')):
                       x=api(path(src)+'?ref='+urllib.parse.quote(ref,safe='/'));raw=base64.b64decode(x['content'])
                       assert x['sha']==sha==hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
                       pathlib.Path(tmp,dest).write_bytes(raw)
@@ -82,7 +86,7 @@ jobs:
               sh,s=read('renewal-state.json');ch,c=read('control.json')
               assert s['schema']=='CVP_EXTERNAL_FINANCE_RELAY_V2' and s['realEUR']==0 and s['certified'] is False
               assert c['schema']=='CVP_EXTERNAL_FINANCE_STEERING_V1' and c['paperOnly'] is True and type(c['paused']) is bool
-              assert type(c['maxCompositionBatches']) is int and 0<=c['maxCompositionBatches']<=6
+              assert type(c['maxCompositionBatches']) is int and 0<=c['maxCompositionBatches']<=16
               assert re.fullmatch(r'20[0-9]{2}-(0[1-9]|1[0-2])',s['period'])
               assert re.fullmatch('[0-9]{1,20}',s['parent'])
               assert s['auditedPolicies']==s['priorAuditedPolicies']+s['cohortAuditedPolicies']
@@ -94,7 +98,7 @@ jobs:
                   assert read('control.json')[0]==ch
                   s['status']='WAIT_FRESH_DATA';put('renewal-state.json',s,sh);sh,s=read('renewal-state.json')
               if s['status']=='READY':
-                  assert 1<=s['nextHop']<=12
+                  assert 1<=s['nextHop']<=22
                   print('CVP_RENEWAL_READY');out(True,s);raise SystemExit(0)
               assert s['status']=='WAIT_FRESH_DATA'
               now=dt.datetime.now(dt.timezone.utc)
@@ -145,7 +149,7 @@ jobs:
                   if ex.code!=404:raise
                   put(archive,s)
               if priority is not None:print('CVP_GENERIC_PRIORITY_FROZEN')
-              n={**s,'modelPriority':priority,'period':period,'previousPeriod':s['period'],'priorAuditedPolicies':s['auditedPolicies'],'cohortAuditedPolicies':0,'nextHop':1,'frontierHistory':[],'compositionHistory':[],'status':'READY','cohortScope':'HISTORICAL_ROLLING_OVERLAP_NOT_UNSEEN','previousStateBlob':sh,'lastQualified':0}
+              n={**s,'trainingFeedback':[],'modelPriority':priority,'period':period,'previousPeriod':s['period'],'priorAuditedPolicies':s['auditedPolicies'],'cohortAuditedPolicies':0,'nextHop':1,'frontierHistory':[],'compositionHistory':[],'status':'READY','cohortScope':'HISTORICAL_ROLLING_OVERLAP_NOT_UNSEEN','previousStateBlob':sh,'lastQualified':0}
               assert read('control.json')[0]==ch
               put('renewal-state.json',n,sh)
               print('CVP_RENEWAL_COHORT_ADVANCED');out(True,n)
@@ -168,7 +172,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          [[ "$CVP_HOP" =~ ^([1-9]|1[0-2])$ && "$CVP_PARENT" =~ ^[0-9]+$ ]]
+          [[ "$CVP_HOP" =~ ^([1-9]|1[0-9]|2[0-2])$ && "$CVP_PARENT" =~ ^[0-9]+$ ]]
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CVP_PARENT" --jq '.conclusion' | grep -Fx success
       - name: Load pinned private inputs and checkpoint
         env:
@@ -190,16 +194,16 @@ jobs:
               assert get('').get('private') is True
               root=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/frontier-50016579723/'
               d=pathlib.Path(os.environ['RUNNER_TEMP'])/'cvp-continuation';d.mkdir(mode=0o700)
-              hashes={'composition.py':'bbb1b1159792b147c8bf080fcac68f6d6e3d2175','relay-v3.py':'1970d6f69f2a2a778abf825fd2ad2f285e681377'}
-              names=['composition.py','relay-v3.py','renewal-state.json','control.json']
-              if os.environ['CVP_STAGE']=='audit':names.append('batch-'+os.environ['CVP_RUN']+'.json')
+              hashes={'composition.py':'bbb1b1159792b147c8bf080fcac68f6d6e3d2175','relay-v4.py':'9b81e2f4a24b7cac4a02b76b1d76ccea8c6a9c29'}
+              names=['composition.py','relay-v4.py','renewal-state.json','control.json']
+              if os.environ['CVP_STAGE']=='audit':names.extend(['batch-'+os.environ['CVP_RUN']+'.json','telemetry-'+os.environ['CVP_RUN']+'.json'])
               ids={}
               for p in names:
                   x=get('/contents/'+urllib.parse.quote(root+p,safe='/')+'?ref='+urllib.parse.quote(ref,safe=''))
                   raw=base64.b64decode(x['content'])
                   assert len(raw)<2000000 and x['sha']==hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
                   if p in hashes:assert x['sha']==hashes[p]
-                  (d/('result.json' if p.startswith('batch-') else 'state.json' if p=='renewal-state.json' else 'relay.py' if p=='relay-v3.py' else p)).write_bytes(raw);ids[p]=x['sha']
+                  (d/('result.json' if p.startswith('batch-') else 'telemetry.json' if p.startswith('telemetry-') else 'state.json' if p=='renewal-state.json' else 'relay.py' if p=='relay-v4.py' else p)).write_bytes(raw);ids[p]=x['sha']
               s=json.loads((d/'state.json').read_text());c=json.loads((d/'control.json').read_text())
               assert s['nextHop']==int(os.environ['CVP_HOP']) and s['parent']==os.environ['CVP_PARENT']
               assert s['status']=='READY' and c['paused'] is False and c['paperOnly'] is True
@@ -247,12 +251,14 @@ jobs:
               assert r['run']==rid and r['realEUR']==0 and r['certified'] is False and r['policies']==27
               again=False
               if os.environ['CVP_STAGE']=='run':
+                  put('telemetry-'+rid+'.json',json.loads((d/'telemetry.json').read_text()))
                   put('batch-'+rid+'.json',r)
               else:
                   assert get('batch-'+rid+'.json')['sha']==ids['batch-'+rid+'.json']
+                  assert get('telemetry-'+rid+'.json')['sha']==ids['telemetry-'+rid+'.json']
                   n=json.loads((d/'next.json').read_text())
                   assert n['realEUR']==0 and n['certified'] is False and n['parent']==rid and n['nextHop']==int(os.environ['CVP_HOP'])+1
-                  receipt={'schema':'CVP_EXTERNAL_CPU_INDEPENDENT_AUDIT_V1','run':rid,'parent':r['parent'],'batchBlob':ids['batch-'+rid+'.json'],'replayEqual':True,'realEUR':0,'certified':False,'policies':27,'qualified':r['qualified'],'scope':'HISTORICAL_ONLY','stateDigest':hashlib.sha256(json.dumps(n,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest(),'auditRepository':os.environ['GITHUB_REPOSITORY'],'auditCommit':os.environ['GITHUB_SHA']}
+                  receipt={'schema':'CVP_EXTERNAL_CPU_INDEPENDENT_AUDIT_V1','run':rid,'parent':r['parent'],'batchBlob':ids['batch-'+rid+'.json'],'telemetryBlob':ids['telemetry-'+rid+'.json'],'replayEqual':True,'realEUR':0,'certified':False,'policies':27,'qualified':r['qualified'],'scope':'HISTORICAL_ONLY','stateDigest':hashlib.sha256(json.dumps(n,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest(),'auditRepository':os.environ['GITHUB_REPOSITORY'],'auditCommit':os.environ['GITHUB_SHA']}
                   put('audit-'+rid+'.json',receipt)
                   assert get('control.json')['sha']==ids['control.json']
                   put('renewal-state.json',n,ids['renewal-state.json'])
@@ -298,16 +304,16 @@ jobs:
               assert get('').get('private') is True
               root=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/frontier-50016579723/'
               d=pathlib.Path(os.environ['RUNNER_TEMP'])/'cvp-continuation';d.mkdir(mode=0o700)
-              hashes={'composition.py':'bbb1b1159792b147c8bf080fcac68f6d6e3d2175','relay-v3.py':'1970d6f69f2a2a778abf825fd2ad2f285e681377'}
-              names=['composition.py','relay-v3.py','renewal-state.json','control.json']
-              if os.environ['CVP_STAGE']=='audit':names.append('batch-'+os.environ['CVP_RUN']+'.json')
+              hashes={'composition.py':'bbb1b1159792b147c8bf080fcac68f6d6e3d2175','relay-v4.py':'9b81e2f4a24b7cac4a02b76b1d76ccea8c6a9c29'}
+              names=['composition.py','relay-v4.py','renewal-state.json','control.json']
+              if os.environ['CVP_STAGE']=='audit':names.extend(['batch-'+os.environ['CVP_RUN']+'.json','telemetry-'+os.environ['CVP_RUN']+'.json'])
               ids={}
               for p in names:
                   x=get('/contents/'+urllib.parse.quote(root+p,safe='/')+'?ref='+urllib.parse.quote(ref,safe=''))
                   raw=base64.b64decode(x['content'])
                   assert len(raw)<2000000 and x['sha']==hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
                   if p in hashes:assert x['sha']==hashes[p]
-                  (d/('result.json' if p.startswith('batch-') else 'state.json' if p=='renewal-state.json' else 'relay.py' if p=='relay-v3.py' else p)).write_bytes(raw);ids[p]=x['sha']
+                  (d/('result.json' if p.startswith('batch-') else 'telemetry.json' if p.startswith('telemetry-') else 'state.json' if p=='renewal-state.json' else 'relay.py' if p=='relay-v4.py' else p)).write_bytes(raw);ids[p]=x['sha']
               s=json.loads((d/'state.json').read_text());c=json.loads((d/'control.json').read_text())
               assert s['nextHop']==int(os.environ['CVP_HOP']) and s['parent']==os.environ['CVP_PARENT']
               assert s['status']=='READY' and c['paused'] is False and c['paperOnly'] is True
@@ -355,12 +361,14 @@ jobs:
               assert r['run']==rid and r['realEUR']==0 and r['certified'] is False and r['policies']==27
               again=False
               if os.environ['CVP_STAGE']=='run':
+                  put('telemetry-'+rid+'.json',json.loads((d/'telemetry.json').read_text()))
                   put('batch-'+rid+'.json',r)
               else:
                   assert get('batch-'+rid+'.json')['sha']==ids['batch-'+rid+'.json']
+                  assert get('telemetry-'+rid+'.json')['sha']==ids['telemetry-'+rid+'.json']
                   n=json.loads((d/'next.json').read_text())
                   assert n['realEUR']==0 and n['certified'] is False and n['parent']==rid and n['nextHop']==int(os.environ['CVP_HOP'])+1
-                  receipt={'schema':'CVP_EXTERNAL_CPU_INDEPENDENT_AUDIT_V1','run':rid,'parent':r['parent'],'batchBlob':ids['batch-'+rid+'.json'],'replayEqual':True,'realEUR':0,'certified':False,'policies':27,'qualified':r['qualified'],'scope':'HISTORICAL_ONLY','stateDigest':hashlib.sha256(json.dumps(n,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest(),'auditRepository':os.environ['GITHUB_REPOSITORY'],'auditCommit':os.environ['GITHUB_SHA']}
+                  receipt={'schema':'CVP_EXTERNAL_CPU_INDEPENDENT_AUDIT_V1','run':rid,'parent':r['parent'],'batchBlob':ids['batch-'+rid+'.json'],'telemetryBlob':ids['telemetry-'+rid+'.json'],'replayEqual':True,'realEUR':0,'certified':False,'policies':27,'qualified':r['qualified'],'scope':'HISTORICAL_ONLY','stateDigest':hashlib.sha256(json.dumps(n,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest(),'auditRepository':os.environ['GITHUB_REPOSITORY'],'auditCommit':os.environ['GITHUB_SHA']}
                   put('audit-'+rid+'.json',receipt)
                   assert get('control.json')['sha']==ids['control.json']
                   put('renewal-state.json',n,ids['renewal-state.json'])
@@ -386,3 +394,21 @@ jobs:
     steps:
       - name: Dispatch next audited research batch
         run: gh workflow run cvp-private-finance-renewal.yml --repo "$GITHUB_REPOSITORY" --ref public-feed-recursion-test
+  recover:
+    needs: [gate, route, audit, wake]
+    if: always() && github.ref == 'refs/heads/public-feed-recursion-test' && github.run_attempt == 1 && (needs.gate.result == 'failure' || needs.route.result == 'failure' || needs.audit.result == 'failure' || needs.wake.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: read
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RECOVERY: ${{ inputs.recovery || '0' }}
+    steps:
+      - name: Bounded restart from last audited checkpoint
+        run: |
+          set -euo pipefail
+          [[ "$RECOVERY" =~ ^[0-2]$ ]] || exit 1
+          if [[ "$RECOVERY" == 2 ]]; then echo CVP_RECOVERY_BUDGET_EXHAUSTED; exit 0; fi
+          gh workflow run cvp-private-finance-renewal.yml --repo "$GITHUB_REPOSITORY" --ref public-feed-recursion-test -f recovery="$((RECOVERY+1))"
