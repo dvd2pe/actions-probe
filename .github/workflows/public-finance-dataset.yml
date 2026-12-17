@@ -1,0 +1,96 @@
+name: CVP public content-addressed dataset checkpoint
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-finance-dataset.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: cvp-finance-dataset
+  cancel-in-progress: false
+jobs:
+  store:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DIGEST: 1b6cafc29db06e48ea8bfc6515d5d89eec65844beb696ce71e5d459804ba57c1
+    steps:
+      - name: Confirm source is the approved completed public market run
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/49954118268" --jq '[.path,.head_branch,.status,.conclusion] | join("|")')" = ".github/workflows/public-finance-adaptive-successor.yml|lab/public-prediction-controls|completed|success"
+      - uses: actions/download-artifact@v4
+        with:
+          name: cvp-adaptive-state
+          run-id: '49954118268'
+          github-token: ${{ github.token }}
+          path: /tmp/cvp
+      - name: Persist verified small public market dataset once, with provenance
+        run: |
+          python3 - <<'PY'
+          import base64,hashlib,json,os,subprocess,zipfile
+          from pathlib import Path
+          root=Path('/tmp/cvp');b=(root/'history.npz').read_bytes();r=json.loads((root/'state.json').read_text())
+          d=hashlib.sha256(b).hexdigest();assert d==os.environ['DIGEST']==r['dataset_sha256']
+          assert r['scope']=='PAPER_RESEARCH_ONLY' and r['run']=='49954118268' and r['real_orders']==r['certified']==0
+          assert 0<len(b)<900000
+          with zipfile.ZipFile(root/'history.npz') as z:
+              assert set(z.namelist())=={'BTCUSDT.npy','ETHUSDT.npy'}
+              assert sum(x.file_size for x in z.infolist())<2000000 and z.testzip() is None
+          repo='repos/'+os.environ['GITHUB_REPOSITORY']+'/contents/'
+          ref='lab/public-prediction-controls'
+          def store(path,body):
+              p=repo+path
+              # Fail closed on any lookup error other than a confirmed 404.
+              q=subprocess.run(['gh','api',p+'?ref='+ref],capture_output=True)
+              if q.returncode==0:
+                  old=json.loads(q.stdout);assert base64.b64decode(old['content'])==body
+                  return 'REUSED',old['sha']
+              assert 'HTTP 404' in q.stderr.decode(),q.stderr.decode()
+              payload=dict(message='CVP immutable public market checkpoint '+d[:12],branch=ref,content=base64.b64encode(body).decode())
+              v=json.loads(subprocess.check_output(['gh','api','--method','PUT',p,'--input','-'],input=json.dumps(payload).encode()))
+              return 'CREATED',v['content']['sha']
+          path='.cvp/datasets/'+d+'.npz'
+          state,blob=store(path,b)
+          manifest=dict(schema=1,scope='PUBLIC_MARKET_DATA_ONLY',sha256=d,git_blob_sha=blob,bytes=len(b),path=path,source_run=49954118268,source_artifact=17070843095,origin='Binance Vision public spot hourly archives',symbols=['BTCUSDT','ETHUSDT'],start='2025-12-01',end_exclusive='2026-12-01',rows=17520,real_orders=0)
+          ms,mb=store('.cvp/datasets/'+d+'.json',(json.dumps(manifest,sort_keys=True,indent=2)+'\n').encode())
+          print('CVP_DATASET_STORED',json.dumps(dict(status=state,manifest_status=ms,manifest_blob=mb,**manifest)),flush=True)
+          PY
+  readback:
+    needs: store
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DIGEST: 1b6cafc29db06e48ea8bfc6515d5d89eec65844beb696ce71e5d459804ba57c1
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install numerical reader
+        run: |
+          python -m pip install --only-binary=:all: numpy==2.2.6
+      - name: Read immutable Git objects without artifact or market downloads
+        run: |
+          python - <<'PY'
+          import base64,hashlib,io,json,os,subprocess
+          import numpy as np
+          d=os.environ['DIGEST'];repo='repos/'+os.environ['GITHUB_REPOSITORY']+'/contents/'
+          def read(p):
+              e=json.loads(subprocess.check_output(['gh','api',repo+p+'?ref=lab/public-prediction-controls']))
+              return base64.b64decode(e['content']),e['sha']
+          m,_=read('.cvp/datasets/'+d+'.json');m=json.loads(m);b,blob=read(m['path'])
+          assert m['scope']=='PUBLIC_MARKET_DATA_ONLY' and m['sha256']==d==hashlib.sha256(b).hexdigest()
+          assert len(b)==m['bytes'] and blob==m['git_blob_sha']
+          a=np.load(io.BytesIO(b),allow_pickle=False);assert set(a.files)==set(m['symbols'])
+          assert sum(len(a[x]) for x in a.files)==m['rows']==17520
+          for x in a.files:
+              v=a[x];assert v.shape==(8760,6) and np.isfinite(v).all() and np.all(np.diff(v[:,0])==3600000)
+          assert np.array_equal(a['BTCUSDT'][:,0],a['ETHUSDT'][:,0])
+          print('CVP_DATASET_READBACK_PASS',json.dumps(dict(sha256=d,rows=m['rows'],bytes=len(b),artifact_downloads=0,market_downloads=0,storage='git_content_addressed',real_orders=0)),flush=True)
+          PY
