@@ -1,0 +1,258 @@
+name: CVP private finance continuation
+on:
+  push:
+    branches: [public-feed-recursion-test]
+    paths: ['.github/workflows/cvp-private-finance-continuation.yml']
+  workflow_dispatch:
+    inputs:
+      hop:
+        required: true
+        type: string
+      parent:
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: cvp-private-finance-continuation
+  cancel-in-progress: false
+jobs:
+  route:
+    if: github.repository == 'dvd2pe/actions-probe' && github.ref == 'refs/heads/public-feed-recursion-test'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    environment: private-ledger-bridge
+    env:
+      CVP_HOP: ${{ inputs.hop || '1' }}
+      CVP_PARENT: ${{ inputs.parent || '50029320472' }}
+      CVP_RUN: ${{ github.run_id }}
+      CVP_STAGE: run
+    steps:
+      - name: Verify completed public predecessor
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$CVP_HOP" =~ ^[1-7]$ && "$CVP_PARENT" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CVP_PARENT" --jq '.conclusion' | grep -Fx success
+      - name: Load pinned private inputs and checkpoint
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,hashlib,json,os,pathlib,re,urllib.request,urllib.parse
+          try:
+              token=os.environ['BRIDGE_TOKEN'];c=json.loads(os.environ['BRIDGE_CONFIG'])
+              repo,ref,ledger=[c[k] for k in ('repo','ref','ledger')]
+              assert re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ref)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ledger) and not ledger.startswith('/') and '..' not in ledger.split('/') and ledger.endswith('/GVP_STATUS.json')
+              def get(p):
+                  req=urllib.request.Request('https://api.github.com/repos/'+repo+p,headers={'Authorization':'Bearer '+token,'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28','User-Agent':'cvp-private-continuation'})
+                  with urllib.request.urlopen(req,timeout=20) as res:return json.load(res)
+              assert get('').get('private') is True
+              root=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/frontier-50016579723/'
+              d=pathlib.Path(os.environ['RUNNER_TEMP'])/'cvp-continuation';d.mkdir(mode=0o700)
+              hashes={'composition.py':'bbb1b1159792b147c8bf080fcac68f6d6e3d2175','relay.py':'0703e98a5d020823de9ea9d97dafbe5812de0c6b'}
+              names=['composition.py','relay.py','state.json','control.json']
+              if os.environ['CVP_STAGE']=='audit':names.append('batch-'+os.environ['CVP_RUN']+'.json')
+              ids={}
+              for p in names:
+                  x=get('/contents/'+urllib.parse.quote(root+p,safe='/')+'?ref='+urllib.parse.quote(ref,safe=''))
+                  raw=base64.b64decode(x['content'])
+                  assert len(raw)<2000000 and x['sha']==hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
+                  if p in hashes:assert x['sha']==hashes[p]
+                  (d/('result.json' if p.startswith('batch-') else p)).write_bytes(raw);ids[p]=x['sha']
+              s=json.loads((d/'state.json').read_text());c=json.loads((d/'control.json').read_text())
+              assert s['nextHop']==int(os.environ['CVP_HOP']) and s['parent']==os.environ['CVP_PARENT']
+              assert s['status']=='READY' and c['paused'] is False and c['paperOnly'] is True
+              (d/'ids.json').write_text(json.dumps(ids))
+              print('CVP_PRIVATE_CHECKPOINT_VERIFIED')
+          except Exception:raise SystemExit('CVP_PRIVATE_CHECKPOINT_BLOCKED') from None
+          PY
+      - name: Execute isolated paper-only CPU calculation
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os,pathlib,subprocess
+          d=pathlib.Path(os.environ['RUNNER_TEMP'])/'cvp-continuation'
+          env={k:os.environ[k] for k in ('PATH','CVP_HOP','CVP_PARENT','CVP_RUN','CVP_STAGE')}
+          env.update(HOME=str(d),PYTHONNOUSERSITE='1')
+          check="import sys,runpy;sys.path.insert(0,'.');sys.argv=['relay.py',sys.argv[1]];runpy.run_path('relay.py',run_name='__main__')"
+          p=subprocess.run(['python3','-I','-c',check,os.environ['CVP_STAGE']],cwd=d,env=env,capture_output=True,timeout=240)
+          if p.returncode:raise SystemExit('CVP_PRIVATE_CALCULATION_FAILED')
+          print('CVP_PRIVATE_CALCULATION_PASS')
+          PY
+      - name: Persist private receipt or audited state
+        id: persist
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,hashlib,json,os,pathlib,urllib.request,urllib.parse
+          try:
+              c=json.loads(os.environ['BRIDGE_CONFIG']);repo,ref,ledger=[c[k] for k in ('repo','ref','ledger')]
+              d=pathlib.Path(os.environ['RUNNER_TEMP'])/'cvp-continuation'
+              ids=json.loads((d/'ids.json').read_text());root=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/frontier-50016579723/'
+              h={'Authorization':'Bearer '+os.environ['BRIDGE_TOKEN'],'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28','User-Agent':'cvp-private-continuation'}
+              def url(p):return 'https://api.github.com/repos/'+repo+'/contents/'+urllib.parse.quote(root+p,safe='/')
+              def get(p):
+                  with urllib.request.urlopen(urllib.request.Request(url(p)+'?ref='+urllib.parse.quote(ref,safe=''),headers=h),timeout=20) as res:return json.load(res)
+              def put(p,q,sha=None):
+                  body={'message':'[skip ci] private continuation evidence','branch':ref,'content':base64.b64encode(json.dumps(q,sort_keys=True,allow_nan=False).encode()).decode()}
+                  if sha:body['sha']=sha
+                  with urllib.request.urlopen(urllib.request.Request(url(p),data=json.dumps(body).encode(),method='PUT',headers=h),timeout=30) as res:assert res.status in (200,201)
+                  assert json.loads(base64.b64decode(get(p)['content']))==q
+              for p in ('state.json','control.json'):assert get(p)['sha']==ids[p]
+              r=json.loads((d/'result.json').read_text());rid=os.environ['CVP_RUN']
+              assert r['run']==rid and r['realEUR']==0 and r['certified'] is False and r['policies']==27
+              again=False
+              if os.environ['CVP_STAGE']=='run':
+                  put('batch-'+rid+'.json',r)
+              else:
+                  assert get('batch-'+rid+'.json')['sha']==ids['batch-'+rid+'.json']
+                  n=json.loads((d/'next.json').read_text())
+                  assert n['realEUR']==0 and n['certified'] is False and n['parent']==rid and n['nextHop']==int(os.environ['CVP_HOP'])+1
+                  receipt={'schema':'CVP_EXTERNAL_CPU_INDEPENDENT_AUDIT_V1','run':rid,'parent':r['parent'],'batchBlob':ids['batch-'+rid+'.json'],'replayEqual':True,'realEUR':0,'certified':False,'policies':27,'qualified':r['qualified'],'scope':'HISTORICAL_ONLY','stateDigest':hashlib.sha256(json.dumps(n,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest(),'auditRepository':os.environ['GITHUB_REPOSITORY'],'auditCommit':os.environ['GITHUB_SHA']}
+                  put('audit-'+rid+'.json',receipt)
+                  assert get('control.json')['sha']==ids['control.json']
+                  put('state.json',n,ids['state.json'])
+                  again=n['status']=='READY'
+                  print('CVP_INDEPENDENT_AUDIT_PERSISTED')
+              with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('again='+str(again).lower()+'\n')
+              print('CVP_PRIVATE_WRITE_PASS')
+          except Exception:raise SystemExit('CVP_PRIVATE_WRITE_BLOCKED') from None
+          PY
+      - name: Delete private temporary files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/cvp-continuation"
+  audit:
+    needs: route
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    environment: private-ledger-bridge
+    outputs:
+      again: ${{ steps.persist.outputs.again }}
+    env:
+      CVP_HOP: ${{ inputs.hop || '1' }}
+      CVP_PARENT: ${{ inputs.parent || '50029320472' }}
+      CVP_RUN: ${{ github.run_id }}
+      CVP_STAGE: audit
+    steps:
+      - name: Load pinned private inputs and checkpoint
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,hashlib,json,os,pathlib,re,urllib.request,urllib.parse
+          try:
+              token=os.environ['BRIDGE_TOKEN'];c=json.loads(os.environ['BRIDGE_CONFIG'])
+              repo,ref,ledger=[c[k] for k in ('repo','ref','ledger')]
+              assert re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ref)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ledger) and not ledger.startswith('/') and '..' not in ledger.split('/') and ledger.endswith('/GVP_STATUS.json')
+              def get(p):
+                  req=urllib.request.Request('https://api.github.com/repos/'+repo+p,headers={'Authorization':'Bearer '+token,'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28','User-Agent':'cvp-private-continuation'})
+                  with urllib.request.urlopen(req,timeout=20) as res:return json.load(res)
+              assert get('').get('private') is True
+              root=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/frontier-50016579723/'
+              d=pathlib.Path(os.environ['RUNNER_TEMP'])/'cvp-continuation';d.mkdir(mode=0o700)
+              hashes={'composition.py':'bbb1b1159792b147c8bf080fcac68f6d6e3d2175','relay.py':'0703e98a5d020823de9ea9d97dafbe5812de0c6b'}
+              names=['composition.py','relay.py','state.json','control.json']
+              if os.environ['CVP_STAGE']=='audit':names.append('batch-'+os.environ['CVP_RUN']+'.json')
+              ids={}
+              for p in names:
+                  x=get('/contents/'+urllib.parse.quote(root+p,safe='/')+'?ref='+urllib.parse.quote(ref,safe=''))
+                  raw=base64.b64decode(x['content'])
+                  assert len(raw)<2000000 and x['sha']==hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
+                  if p in hashes:assert x['sha']==hashes[p]
+                  (d/('result.json' if p.startswith('batch-') else p)).write_bytes(raw);ids[p]=x['sha']
+              s=json.loads((d/'state.json').read_text());c=json.loads((d/'control.json').read_text())
+              assert s['nextHop']==int(os.environ['CVP_HOP']) and s['parent']==os.environ['CVP_PARENT']
+              assert s['status']=='READY' and c['paused'] is False and c['paperOnly'] is True
+              (d/'ids.json').write_text(json.dumps(ids))
+              print('CVP_PRIVATE_CHECKPOINT_VERIFIED')
+          except Exception:raise SystemExit('CVP_PRIVATE_CHECKPOINT_BLOCKED') from None
+          PY
+      - name: Execute isolated paper-only CPU calculation
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os,pathlib,subprocess
+          d=pathlib.Path(os.environ['RUNNER_TEMP'])/'cvp-continuation'
+          env={k:os.environ[k] for k in ('PATH','CVP_HOP','CVP_PARENT','CVP_RUN','CVP_STAGE')}
+          env.update(HOME=str(d),PYTHONNOUSERSITE='1')
+          check="import sys,runpy;sys.path.insert(0,'.');sys.argv=['relay.py',sys.argv[1]];runpy.run_path('relay.py',run_name='__main__')"
+          p=subprocess.run(['python3','-I','-c',check,os.environ['CVP_STAGE']],cwd=d,env=env,capture_output=True,timeout=240)
+          if p.returncode:raise SystemExit('CVP_PRIVATE_CALCULATION_FAILED')
+          print('CVP_PRIVATE_CALCULATION_PASS')
+          PY
+      - name: Persist private receipt or audited state
+        id: persist
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,hashlib,json,os,pathlib,urllib.request,urllib.parse
+          try:
+              c=json.loads(os.environ['BRIDGE_CONFIG']);repo,ref,ledger=[c[k] for k in ('repo','ref','ledger')]
+              d=pathlib.Path(os.environ['RUNNER_TEMP'])/'cvp-continuation'
+              ids=json.loads((d/'ids.json').read_text());root=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/frontier-50016579723/'
+              h={'Authorization':'Bearer '+os.environ['BRIDGE_TOKEN'],'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28','User-Agent':'cvp-private-continuation'}
+              def url(p):return 'https://api.github.com/repos/'+repo+'/contents/'+urllib.parse.quote(root+p,safe='/')
+              def get(p):
+                  with urllib.request.urlopen(urllib.request.Request(url(p)+'?ref='+urllib.parse.quote(ref,safe=''),headers=h),timeout=20) as res:return json.load(res)
+              def put(p,q,sha=None):
+                  body={'message':'[skip ci] private continuation evidence','branch':ref,'content':base64.b64encode(json.dumps(q,sort_keys=True,allow_nan=False).encode()).decode()}
+                  if sha:body['sha']=sha
+                  with urllib.request.urlopen(urllib.request.Request(url(p),data=json.dumps(body).encode(),method='PUT',headers=h),timeout=30) as res:assert res.status in (200,201)
+                  assert json.loads(base64.b64decode(get(p)['content']))==q
+              for p in ('state.json','control.json'):assert get(p)['sha']==ids[p]
+              r=json.loads((d/'result.json').read_text());rid=os.environ['CVP_RUN']
+              assert r['run']==rid and r['realEUR']==0 and r['certified'] is False and r['policies']==27
+              again=False
+              if os.environ['CVP_STAGE']=='run':
+                  put('batch-'+rid+'.json',r)
+              else:
+                  assert get('batch-'+rid+'.json')['sha']==ids['batch-'+rid+'.json']
+                  n=json.loads((d/'next.json').read_text())
+                  assert n['realEUR']==0 and n['certified'] is False and n['parent']==rid and n['nextHop']==int(os.environ['CVP_HOP'])+1
+                  receipt={'schema':'CVP_EXTERNAL_CPU_INDEPENDENT_AUDIT_V1','run':rid,'parent':r['parent'],'batchBlob':ids['batch-'+rid+'.json'],'replayEqual':True,'realEUR':0,'certified':False,'policies':27,'qualified':r['qualified'],'scope':'HISTORICAL_ONLY','stateDigest':hashlib.sha256(json.dumps(n,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest(),'auditRepository':os.environ['GITHUB_REPOSITORY'],'auditCommit':os.environ['GITHUB_SHA']}
+                  put('audit-'+rid+'.json',receipt)
+                  assert get('control.json')['sha']==ids['control.json']
+                  put('state.json',n,ids['state.json'])
+                  again=n['status']=='READY'
+                  print('CVP_INDEPENDENT_AUDIT_PERSISTED')
+              with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('again='+str(again).lower()+'\n')
+              print('CVP_PRIVATE_WRITE_PASS')
+          except Exception:raise SystemExit('CVP_PRIVATE_WRITE_BLOCKED') from None
+          PY
+      - name: Delete private temporary files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/cvp-continuation"
+  wake:
+    needs: audit
+    if: needs.audit.outputs.again == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: write
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CVP_HOP: ${{ inputs.hop || '1' }}
+    steps:
+      - name: Dispatch bounded successor
+        run: |
+          set -euo pipefail
+          [[ "$CVP_HOP" =~ ^[1-6]$ ]]
+          gh workflow run cvp-private-finance-continuation.yml --repo "$GITHUB_REPOSITORY" --ref public-feed-recursion-test -f hop="$((CVP_HOP+1))" -f parent="$GITHUB_RUN_ID"
