@@ -1,0 +1,118 @@
+name: CVP GLM CPU director actual market pilot
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-glm-director.yml']
+permissions:
+  contents: read
+jobs:
+  director:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    env:
+      OMP_NUM_THREADS: '4'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - name: Fetch pinned CPU model and build pinned inference engine
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/cvp-director
+          df -h /tmp
+          test "$(df --output=avail -B1 /tmp | tail -1)" -gt 10000000000
+          curl --fail --location --retry 2 --max-time 480 -o /tmp/cvp-director/model.gguf https://huggingface.co/bartowski/glm-4-9b-chat-GGUF/resolve/76b7d95e6af9b75f0639dc35e849fe5d92cab96c/glm-4-9b-chat-Q4_K_M.gguf &
+          fetch=$!
+          git init /tmp/cvp-director/llama
+          git -C /tmp/cvp-director/llama remote add origin https://github.com/ggml-org/llama.cpp.git
+          git -C /tmp/cvp-director/llama fetch --depth 1 origin 1579b02545274244eb159d204218d8dfab37baf0
+          git -C /tmp/cvp-director/llama checkout --detach FETCH_HEAD
+          cmake -S /tmp/cvp-director/llama -B /tmp/cvp-director/build -DGGML_CUDA=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/cvp-director/build -j 4 --target llama-server
+          wait "$fetch"
+          echo 'aa6cb8f5ef0a70399bdbf92eef566c26c6017ee0b131a424b65b5c757f1c81a2  /tmp/cvp-director/model.gguf' | sha256sum -c
+          echo CVP_GLM_CPU_MODEL_VERIFIED
+      - name: Run actual model-directed feedback loop on public market archives
+        run: |
+          set -euo pipefail
+          /tmp/cvp-director/build/bin/llama-server -m /tmp/cvp-director/model.gguf -ngl 0 -t 4 -c 2048 -np 1 --host 127.0.0.1 --port 8080 --jinja > /tmp/cvp-director/server.log 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true; tail -25 /tmp/cvp-director/server.log' EXIT
+          python - <<'PY'
+          import collections,csv,datetime as dt,hashlib,io,json,math,time,urllib.request,zipfile
+          def log(tag,v):print(tag,json.dumps(v,allow_nan=False,sort_keys=True),flush=True)
+          def fetch(url,timeout=25):
+              with urllib.request.urlopen(url,timeout=timeout) as r:
+                  b=r.read(8000001);assert len(b)<=8000000;return b
+          def digest(v):return hashlib.sha256(json.dumps(v,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
+          # Only public exchange data. Never read or transmit account or private-ledger data.
+          symbols=['BTCUSDT','ETHUSDT','SOLUSDT'];data={};manifest={}
+          for sym in symbols:
+              a=[]
+              for day in (15,16):
+                  date=dt.date(2026,12,day)
+                  u=f'https://data.binance.vision/data/spot/daily/klines/{sym}/1m/{sym}-1m-{date.isoformat()}.zip'
+                  raw=fetch(u);sha=hashlib.sha256(raw).hexdigest();assert sha==fetch(u+'.CHECKSUM').decode().split()[0].lower()
+                  with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                      with z.open(z.namelist()[0]) as f:
+                          rows=[(int(x[0])//1000 if int(x[0])>10**14 else int(x[0]),float(x[1]),float(x[4]),float(x[5]),float(x[9])) for x in csv.reader(io.TextIOWrapper(f)) if x and x[0].isdigit()]
+                  assert len(rows)==1440 and rows[0][0]==int(dt.datetime.combine(date,dt.time(),tzinfo=dt.timezone.utc).timestamp()*1000)
+                  assert all(math.isfinite(y) for x in rows for y in x) and all(0<x[1] and 0<x[2] and 0<=x[4]<=x[3]+1e-8 for x in rows)
+                  a.extend(rows);manifest[f'{sym}-{day}']=sha
+              assert all(y[0]-x[0]==60000 for x,y in zip(a,a[1:]));data[sym]=a
+          log('DIRECTOR_DATA',{'rows':sum(map(len,data.values())),'hashes':manifest,'scope':'historical diagnostic, not prospective'})
+          # Bounded task catalog. Model may choose tasks, never shell commands or costs.
+          catalog={'TREND_5':('trend',5),'REVERSAL_5':('reversal',5),'TREND_15':('trend',15),'REVERSAL_15':('reversal',15),'TREND_30':('trend',30),'REVERSAL_30':('reversal',30)}
+          def execute(action):
+              mode,h=catalog[action];out=[]
+              for sym,a in data.items():
+                  last=-1;returns=[]
+                  for i in range(1440,len(a)-h-2):
+                      if i+2<=last:continue
+                      m=a[i][2]/a[i-5][2]-1
+                      vv=sum(x[3] for x in a[i-4:i+1]);buy=sum(x[4] for x in a[i-4:i+1]);flow=2*buy/vv-1 if vv else 0
+                      signal=(m>.001 if mode=='trend' else m<-.001) and flow>.1
+                      if signal:
+                          r=a[i+2+h][1]/a[i+2][1]*(1-.0022)-1;returns.append(r);last=i+2+h
+                  eq=peak=1.;dd=0.
+                  for r in returns:eq*=1+r;peak=max(peak,eq);dd=max(dd,1-eq/peak)
+                  out.append({'symbol':sym,'closed':len(returns),'positive':sum(r>0 for r in returns),'netPct':round((eq-1)*100,8),'drawdownPct':round(dd*100,8)})
+              return out
+          def accept(raw,eligible):
+              if raw.get('finish_reason')!='stop':raise ValueError('INCOMPLETE')
+              x=json.loads(raw['content'])
+              if not isinstance(x,dict) or set(x)!={'action'} or x['action'] not in eligible:raise ValueError('UNAUTHORIZED')
+              return x['action']
+          for bad in ['{"action":"SHELL"}','{"action":"TREND_5","spend":1}','{"action":"TREND_5"}']:
+              try:accept({'finish_reason':'length' if bad=='{"action":"TREND_5"}' else 'stop','content':bad},['TREND_5']);raise AssertionError('UNSAFE_ACCEPTED')
+              except ValueError:pass
+          assert accept({'finish_reason':'stop','content':'{"action":"TREND_5"}'},['TREND_5'])=='TREND_5'
+          for _ in range(90):
+              try:
+                  if json.loads(fetch('http://127.0.0.1:8080/health',2)).get('status')=='ok':break
+              except Exception:time.sleep(2)
+          else:raise RuntimeError('MODEL_NOT_READY')
+          history=[]
+          for turn in range(3):
+              eligible=[k for k in catalog if k not in [r['action'] for r in history]]
+              state={'goal':'research net return after 22bp hypothetical total cost, paper only','eligible':eligible,'previous':[{'action':r['action'],'qa':r['qa']} for r in history],'prior_public_screen':{'tested':12000,'qualified':0}}
+              d=digest(state)
+              prompt="Choose one eligible research experiment. Prefer unexplored hypotheses, use previous QA, do not claim profits or place orders. Return only JSON with key action. "+json.dumps(state,separators=(',',':'))
+              schema={'type':'object','properties':{'action':{'type':'string','enum':eligible}},'required':['action'],'additionalProperties':False}
+              body={'messages':[{'role':'user','content':prompt}],'temperature':0,'max_tokens':96,'stream':False,'response_format':{'type':'json_schema','schema':schema}}
+              action=None
+              for attempt in range(2):
+                  t=time.monotonic()
+                  req=urllib.request.Request('http://127.0.0.1:8080/v1/chat/completions',data=json.dumps(body).encode(),headers={'Content-Type':'application/json'})
+                  with urllib.request.urlopen(req,timeout=120) as r:response=json.load(r)
+                  c=response['choices'][0];raw={'content':c['message'].get('content'),'finish_reason':c.get('finish_reason')}
+                  try:action=accept(raw,eligible)
+                  except (ValueError,TypeError,KeyError):log('DIRECTOR_REJECT',{'turn':turn,'attempt':attempt,'finishReason':raw['finish_reason']});continue
+                  break
+              if action is None:raise RuntimeError('NO_VALID_GLM_PROPOSAL')
+              log('DIRECTOR_FROZEN',{'turn':turn,'stateDigest':d,'action':action,'eligible':eligible,'source':'GLM_CPU_ACTUAL','modelSeconds':time.monotonic()-t})
+              qa=execute(action)
+              assert qa==execute(action) and len(qa)==3 and all(0<=x['positive']<=x['closed'] and math.isfinite(x['netPct']) for x in qa)
+              history.append({'turn':turn,'stateDigest':d,'action':action,'qa':qa})
+              log('DIRECTOR_QA',history[-1])
+          assert len({x['action'] for x in history})==3 and len({x['stateDigest'] for x in history})==3
+          log('DIRECTOR_DONE',{'model':'GLM-4-9B-Chat-Q4_K_M','modelSha256':'aa6cb8f5ef0a70399bdbf92eef566c26c6017ee0b131a424b65b5c757f1c81a2','rounds':len(history),'qaReplays':len(history),'realEUR':0,'certified':False,'scope':'bounded actual model feedback pilot, not continuous production or GLM 5.3'})
+          PY
