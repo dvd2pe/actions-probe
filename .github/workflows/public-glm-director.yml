@@ -47,7 +47,7 @@ jobs:
           symbols=['BTCUSDT','ETHUSDT','SOLUSDT'];data={};manifest={}
           for sym in symbols:
               a=[]
-              for day in (15,16):
+              for day in (14,15):
                   date=dt.date(2026,12,day)
                   u=f'https://data.binance.vision/data/spot/daily/klines/{sym}/1m/{sym}-1m-{date.isoformat()}.zip'
                   raw=fetch(u);sha=hashlib.sha256(raw).hexdigest();assert sha==fetch(u+'.CHECKSUM').decode().split()[0].lower()
@@ -91,7 +91,7 @@ jobs:
               except Exception:time.sleep(2)
           else:raise RuntimeError('MODEL_NOT_READY')
           history=[]
-          for turn in range(3):
+          for turn in range(6):
               eligible=[k for k in catalog if k not in [r['action'] for r in history]]
               state={'goal':'research net return after 22bp hypothetical total cost, paper only','eligible':eligible,'previous':[{'action':r['action'],'qa':r['qa']} for r in history],'prior_public_screen':{'tested':12000,'qualified':0}}
               d=digest(state)
@@ -113,6 +113,8 @@ jobs:
               assert qa==execute(action) and len(qa)==3 and all(0<=x['positive']<=x['closed'] and math.isfinite(x['netPct']) for x in qa)
               history.append({'turn':turn,'stateDigest':d,'action':action,'qa':qa})
               log('DIRECTOR_QA',history[-1])
-          assert len({x['action'] for x in history})==3 and len({x['stateDigest'] for x in history})==3
+          assert len({x['action'] for x in history})==6 and len({x['stateDigest'] for x in history})==6
+          from pathlib import Path
+          Path('/tmp/cvp-director/feedback.json').write_text(json.dumps({'history':history,'realEUR':0,'source':manifest},sort_keys=True))
           log('DIRECTOR_DONE',{'model':'GLM-4-9B-Chat-Q4_K_M','modelSha256':'aa6cb8f5ef0a70399bdbf92eef566c26c6017ee0b131a424b65b5c757f1c81a2','rounds':len(history),'qaReplays':len(history),'realEUR':0,'certified':False,'scope':'bounded actual model feedback pilot, not continuous production or GLM 5.3'})
           PY
