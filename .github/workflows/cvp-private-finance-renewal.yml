@@ -68,6 +68,17 @@ jobs:
                   if sha:body['sha']=sha
                   api(path(p),'PUT',body)
                   assert read(p)[1]==q
+              # Qualify the exact private ranking adapter, with no credential exposure to its process.
+              import subprocess,tempfile,pathlib,hashlib
+              with tempfile.TemporaryDirectory() as tmp:
+                  for src,dest,sha in (('composition.py','composition.py','bbb1b1159792b147c8bf080fcac68f6d6e3d2175'),('relay-v3.py','relay.py','1970d6f69f2a2a778abf825fd2ad2f285e681377')):
+                      x=api(path(src)+'?ref='+urllib.parse.quote(ref,safe='/'));raw=base64.b64decode(x['content'])
+                      assert x['sha']==sha==hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
+                      pathlib.Path(tmp,dest).write_bytes(raw)
+                  cmd="import sys,runpy;sys.path.insert(0,'.');sys.argv=['relay.py','--test'];runpy.run_path('relay.py',run_name='__main__')"
+                  test=subprocess.run(['python3','-I','-c',cmd],cwd=tmp,env={'PATH':os.environ['PATH'],'HOME':tmp},capture_output=True,timeout=30)
+                  assert test.returncode==0
+              print('CVP_GENERIC_PRIORITY_ADAPTER_TESTS_PASS')
               sh,s=read('renewal-state.json');ch,c=read('control.json')
               assert s['schema']=='CVP_EXTERNAL_FINANCE_RELAY_V2' and s['realEUR']==0 and s['certified'] is False
               assert c['schema']=='CVP_EXTERNAL_FINANCE_STEERING_V1' and c['paperOnly'] is True and type(c['paused']) is bool
@@ -108,7 +119,32 @@ jobs:
               except urllib.error.HTTPError as ex:
                   if ex.code!=404:raise
                   put(archive,s)
-              n={**s,'period':period,'previousPeriod':s['period'],'priorAuditedPolicies':s['auditedPolicies'],'cohortAuditedPolicies':0,'nextHop':1,'frontierHistory':[],'compositionHistory':[],'status':'READY','cohortScope':'HISTORICAL_ROLLING_OVERLAP_NOT_UNSEEN','previousStateBlob':sh,'lastQualified':0}
+              # Public generic rank contains no private inputs. Freeze once per cohort; never execute its contents.
+              priority=None
+              try:
+                  public_repo='dvd2pe/universal-ai-game-studio'
+                  def public(path):
+                      req=urllib.request.Request('https://api.github.com/repos/'+public_repo+path,headers={'Accept':'application/vnd.github+json','User-Agent':'public-priority-reader'})
+                      with urllib.request.urlopen(req,timeout=12) as res:return json.load(res)
+                  f=public('/contents/public-research/priority.json?ref=main')
+                  p=json.loads(base64.b64decode(f['content']))
+                  assert set(p)=={'schema','model','revision','rank','scope','gpu','realEUR','certified','sourceRun','sourceCommit','sourceWorkflowBlob','createdAt'}
+                  assert p['schema']=='PUBLIC_GENERIC_RESEARCH_PRIORITY_V1' and p['model']=='ggml-org/GLM-5.3-Flash-GGUF' and p['revision']=='93ae818df1f051c6ae901ca798baf5e13be654b3'
+                  assert p['scope']=='GENERIC_PUBLIC_RESEARCH_ONLY' and p['gpu']=='H200' and p['realEUR']==0 and p['certified'] is False
+                  assert type(p['rank']) is list and all(type(v) is int for v in p['rank']) and sorted(p['rank'])==list(range(9))
+                  assert re.fullmatch('[0-9]{1,20}',p['sourceRun']) and re.fullmatch('[a-f0-9]{40}',p['sourceCommit'])
+                  assert p['sourceWorkflowBlob']=='d24632cc1f9bb6aac81f3dc78ccc563ec09fc313'
+                  age=now-dt.datetime.fromisoformat(p['createdAt'].replace('Z','+00:00'))
+                  assert dt.timedelta(0)<=age<=dt.timedelta(days=35)
+                  run=public('/actions/runs/'+p['sourceRun'])
+                  assert str(run['id'])==p['sourceRun'] and run['head_repository']['full_name']==public_repo and run['head_branch'] in ('main','qa/modal-auth-preflight-20261214')
+                  assert run['head_sha']==p['sourceCommit'] and run['created_at']==p['createdAt'] and run['run_attempt']==1 and run['conclusion']=='success'
+                  assert run['path']=='.github/workflows/cvp-public-model-priority.yml'
+                  assert public('/contents/.github/workflows/cvp-public-model-priority.yml?ref='+p['sourceCommit'])['sha']==p['sourceWorkflowBlob']
+                  priority=p
+                  print('CVP_GENERIC_PRIORITY_FROZEN')
+              except Exception:print('CVP_GENERIC_PRIORITY_FALLBACK')
+              n={**s,'modelPriority':priority,'period':period,'previousPeriod':s['period'],'priorAuditedPolicies':s['auditedPolicies'],'cohortAuditedPolicies':0,'nextHop':1,'frontierHistory':[],'compositionHistory':[],'status':'READY','cohortScope':'HISTORICAL_ROLLING_OVERLAP_NOT_UNSEEN','previousStateBlob':sh,'lastQualified':0}
               assert read('control.json')[0]==ch
               put('renewal-state.json',n,sh)
               print('CVP_RENEWAL_COHORT_ADVANCED');out(True,n)
@@ -153,8 +189,8 @@ jobs:
               assert get('').get('private') is True
               root=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/frontier-50016579723/'
               d=pathlib.Path(os.environ['RUNNER_TEMP'])/'cvp-continuation';d.mkdir(mode=0o700)
-              hashes={'composition.py':'bbb1b1159792b147c8bf080fcac68f6d6e3d2175','relay-v2.py':'fd346acec934b5c005ce8f8148db25d65744a626'}
-              names=['composition.py','relay-v2.py','renewal-state.json','control.json']
+              hashes={'composition.py':'bbb1b1159792b147c8bf080fcac68f6d6e3d2175','relay-v3.py':'1970d6f69f2a2a778abf825fd2ad2f285e681377'}
+              names=['composition.py','relay-v3.py','renewal-state.json','control.json']
               if os.environ['CVP_STAGE']=='audit':names.append('batch-'+os.environ['CVP_RUN']+'.json')
               ids={}
               for p in names:
@@ -162,7 +198,7 @@ jobs:
                   raw=base64.b64decode(x['content'])
                   assert len(raw)<2000000 and x['sha']==hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
                   if p in hashes:assert x['sha']==hashes[p]
-                  (d/('result.json' if p.startswith('batch-') else 'state.json' if p=='renewal-state.json' else 'relay.py' if p=='relay-v2.py' else p)).write_bytes(raw);ids[p]=x['sha']
+                  (d/('result.json' if p.startswith('batch-') else 'state.json' if p=='renewal-state.json' else 'relay.py' if p=='relay-v3.py' else p)).write_bytes(raw);ids[p]=x['sha']
               s=json.loads((d/'state.json').read_text());c=json.loads((d/'control.json').read_text())
               assert s['nextHop']==int(os.environ['CVP_HOP']) and s['parent']==os.environ['CVP_PARENT']
               assert s['status']=='READY' and c['paused'] is False and c['paperOnly'] is True
@@ -261,8 +297,8 @@ jobs:
               assert get('').get('private') is True
               root=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/frontier-50016579723/'
               d=pathlib.Path(os.environ['RUNNER_TEMP'])/'cvp-continuation';d.mkdir(mode=0o700)
-              hashes={'composition.py':'bbb1b1159792b147c8bf080fcac68f6d6e3d2175','relay-v2.py':'fd346acec934b5c005ce8f8148db25d65744a626'}
-              names=['composition.py','relay-v2.py','renewal-state.json','control.json']
+              hashes={'composition.py':'bbb1b1159792b147c8bf080fcac68f6d6e3d2175','relay-v3.py':'1970d6f69f2a2a778abf825fd2ad2f285e681377'}
+              names=['composition.py','relay-v3.py','renewal-state.json','control.json']
               if os.environ['CVP_STAGE']=='audit':names.append('batch-'+os.environ['CVP_RUN']+'.json')
               ids={}
               for p in names:
@@ -270,7 +306,7 @@ jobs:
                   raw=base64.b64decode(x['content'])
                   assert len(raw)<2000000 and x['sha']==hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
                   if p in hashes:assert x['sha']==hashes[p]
-                  (d/('result.json' if p.startswith('batch-') else 'state.json' if p=='renewal-state.json' else 'relay.py' if p=='relay-v2.py' else p)).write_bytes(raw);ids[p]=x['sha']
+                  (d/('result.json' if p.startswith('batch-') else 'state.json' if p=='renewal-state.json' else 'relay.py' if p=='relay-v3.py' else p)).write_bytes(raw);ids[p]=x['sha']
               s=json.loads((d/'state.json').read_text());c=json.loads((d/'control.json').read_text())
               assert s['nextHop']==int(os.environ['CVP_HOP']) and s['parent']==os.environ['CVP_PARENT']
               assert s['status']=='READY' and c['paused'] is False and c['paperOnly'] is True
