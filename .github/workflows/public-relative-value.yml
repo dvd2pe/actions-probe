@@ -102,12 +102,12 @@ jobs:
                   tested+=1
                   for bp in (9,24,39):
                       # Cost is proportional to total gross exposure, both legs included.
-                      m=replay(ix,0,t,hold,bp/10000)
+                      m=replay(ix,ds,0,t,hold,bp/10000)
                       if good(m,100):sensitivity[str(bp)]+=1
-                  tr=replay(ix,0,t,hold,.0039)
+                  tr=replay(ix,ds,0,t,hold,.0039)
                   if not good(tr,100):continue
                   trainpass+=1
-                  va=replay(ix,t,u,hold,.0039)
+                  va=replay(ix,ds,t,u,hold,.0039)
                   if good(va,30):selected.append((float(va[2]),key,hold,fmt(tr),fmt(va)))
           frozen={}
           for a in selected:
@@ -116,7 +116,7 @@ jobs:
           results=[]
           for _,key,hold,tr,va in frozen.values():
               ix,ds=features[key]
-              m=replay(ix,u,n,hold,.0024);stress=replay(ix,u,n,hold,.0039)
+              m=replay(ix,ds,u,n,hold,.0024);stress=replay(ix,ds,u,n,hold,.0039)
               row=dict(policy=key,hold=hold,train=tr,validation=va,test=fmt(m),stress=fmt(stress))
               results.append(row);log('RELATIVE_RESULT',row)
           log('RELATIVE_SUMMARY',dict(symbol=S,reference=OTHER,policies=tested,training_qualified_by_cost=sensitivity,training_pass=trainpass,validation_pass=len(selected),locked_test=len(results),positive_75_min100=sum(r['test']['n']>=100 and r['test']['win']>=.75 and r['test']['net_pct']>0 and r['stress']['win']>=.75 and r['stress']['net_pct']>0 for r in results),seconds=time.perf_counter()-start,certified=0))
