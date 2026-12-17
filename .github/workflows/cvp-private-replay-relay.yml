@@ -1,0 +1,105 @@
+name: CVP private evidence CPU relay
+on:
+  push:
+    branches: [public-feed-recursion-test]
+    paths: ['.github/workflows/cvp-private-replay-relay.yml']
+permissions:
+  contents: read
+concurrency:
+  group: cvp-private-replay-relay
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository == 'dvd2pe/actions-probe' && github.ref == 'refs/heads/public-feed-recursion-test'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    environment: private-ledger-bridge
+    steps:
+      - name: Fetch immutable private inputs using existing bridge
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,hashlib,json,os,pathlib,re,urllib.request,urllib.parse
+          try:
+              token=os.environ['BRIDGE_TOKEN'];c=json.loads(os.environ['BRIDGE_CONFIG'])
+              repo,ref,ledger=[c[k] for k in ('repo','ref','ledger')]
+              assert re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ref)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ledger) and not ledger.startswith('/') and '..' not in ledger.split('/') and ledger.endswith('/GVP_STATUS.json')
+              def get(p):
+                  req=urllib.request.Request('https://api.github.com/repos/'+repo+p,headers={'Authorization':'Bearer '+token,'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28','User-Agent':'cvp-private-replay'})
+                  with urllib.request.urlopen(req,timeout=20) as res:return json.load(res)
+              assert get('').get('private') is True
+              root=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/frontier-50016579723/'
+              hashes={'executor.py':'17d464a49673f59563d27cff76660415025190c5','receipt.json':'a417a45a7963aca1135d7520eb23eb30812ceafc','parent.json':'1a6e6be4290cc32e30ab27030bc50b2765d12bcd','steering.json':'93ee8c9fe3f0ce2bd76eaa71304fd769d842794a'}
+              d=pathlib.Path(os.environ['RUNNER_TEMP'])/'cvp-replay';d.mkdir(mode=0o700)
+              for p,sha in hashes.items():
+                  x=get('/contents/'+urllib.parse.quote(root+p,safe='/')+'?ref='+urllib.parse.quote(ref,safe=''))
+                  raw=base64.b64decode(x['content'])
+                  assert len(raw)<1000000 and x['sha']==sha==hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
+                  (d/p).write_bytes(raw)
+              print('CVP_PRIVATE_INPUTS_VERIFIED')
+          except Exception:raise SystemExit('CVP_PRIVATE_INPUTS_BLOCKED') from None
+          PY
+      - name: Independent CPU replay without private credentials
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os,pathlib,subprocess
+          d=pathlib.Path(os.environ['RUNNER_TEMP'])/'cvp-replay'
+          check=r"""import hashlib,json,sys
+          sys.path.insert(0,'.')
+          from executor import build,screen,frontier_routes
+          q=json.load(open('receipt.json'));a=json.load(open('parent.json'));cfg=json.load(open('steering.json'))
+          assert q['run']=='50016579723' and q['parent']==a['run']=='50016245409'
+          assert q['schema']=='CVP_FINANCE_EPOCH_V1' and q['scope']=='HISTORICAL_ONLY' and q['realEUR']==0 and q['certified'] is False
+          assert a['qualified']==0 and q['history']==a['history']+[q['action']] and q['eligible']==frontier_routes(a['history']) and q['action'] in q['eligible']
+          assert q['planner']=='GLM' and q['decisionReceipt']['finish_reason']=='stop' and json.loads(q['decisionReceipt']['content'])=={'action':q['action']}
+          assert q['model']==a['model'] and q['revision']==a['revision']
+          assert q['steering']==cfg and hashlib.sha256(json.dumps(cfg,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()==q['steeringDigest']
+          assert cfg['paperOnly'] is True and cfg['mode']=='AUTONOMOUS'
+          def quality(row):
+              v=row['train'];return (min(z['n'] for z in v)>=10,min(z['net'] for z in v),-max(z['dd'] for z in v))
+          top=sorted(a['screened'],key=quality,reverse=True)[:3]
+          feedback={'tested':a['policies'],'qualified':0,'last':a['action'],'trainingPass':a['trainingPass'],'validationPass':a['validationPass'],'trainingNearMisses':[{'hypothesis':row['hypothesis'],'minTrades':min(z['n'] for z in row['train']),'minNet':round(min(z['net'] for z in row['train']),5),'maxDrawdown':round(max(z['dd'] for z in row['train']),5),'minControlMargin':round(min(z['mean']-max(0,z['controlMean']) for z in row['train']),6)} for row in top]}
+          assert q['feedback']==feedback and len(a['screened'])==a['policies']==27
+          data,source=build(q['action'],q['period'])
+          assert source==q['source']
+          result=screen(q['action'],data,source)
+          assert all(q[k]==v for k,v in result.items()) and q['policies']==27
+          assert q['next']==('PROSPECTIVE_PROTOCOL_REQUIRED' if q['qualified'] else 'EPOCH_NEXT' if frontier_routes(q['history']) else 'EPOCH_CATALOG_EXHAUSTED')
+          json.dump({'schema':'CVP_PRIVATE_CPU_REPLAY_V1','sourceRun':q['run'],'parent':q['parent'],'policies':q['policies'],'qualified':q['qualified'],'trainingPass':q['trainingPass'],'validationPass':q['validationPass'],'scope':'HISTORICAL_ONLY','realEUR':0,'certified':False,'replayEqual':True},open('result.json','w'),sort_keys=True)
+          """
+          result=subprocess.run(['python3','-I','-c',check],cwd=d,env={'PATH':os.environ['PATH'],'HOME':str(d),'PYTHONNOUSERSITE':'1'},capture_output=True,timeout=180)
+          if result.returncode:raise SystemExit('CVP_PRIVATE_REPLAY_FAILED')
+          print('CVP_PRIVATE_REPLAY_PASS')
+          PY
+      - name: Persist private receipt only
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,json,os,pathlib,urllib.request,urllib.parse
+          try:
+              c=json.loads(os.environ['BRIDGE_CONFIG']);repo,ref,ledger=[c[k] for k in ('repo','ref','ledger')]
+              d=pathlib.Path(os.environ['RUNNER_TEMP'])/'cvp-replay'
+              q=json.loads((d/'result.json').read_text())
+              assert q['schema']=='CVP_PRIVATE_CPU_REPLAY_V1' and q['replayEqual'] is True and q['realEUR']==0 and q['certified'] is False and q['policies']==27 and q['sourceRun']=='50016579723'
+              q.update(auditRun=os.environ['GITHUB_RUN_ID'],auditRepository=os.environ['GITHUB_REPOSITORY'],auditCommit=os.environ['GITHUB_SHA'],receiptBlob='a417a45a7963aca1135d7520eb23eb30812ceafc',executorBlob='17d464a49673f59563d27cff76660415025190c5')
+              p=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/frontier-50016579723/audit-'+q['auditRun']+'.json'
+              url='https://api.github.com/repos/'+repo+'/contents/'+urllib.parse.quote(p,safe='/')
+              headers={'Authorization':'Bearer '+os.environ['BRIDGE_TOKEN'],'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28','User-Agent':'cvp-private-replay'}
+              body={'message':'[skip ci] private CPU audit receipt','branch':ref,'content':base64.b64encode(json.dumps(q,sort_keys=True,allow_nan=False).encode()).decode()}
+              with urllib.request.urlopen(urllib.request.Request(url,data=json.dumps(body).encode(),method='PUT',headers=headers),timeout=30) as res:assert res.status==201
+              with urllib.request.urlopen(urllib.request.Request(url+'?ref='+urllib.parse.quote(ref,safe=''),headers=headers),timeout=20) as res:assert json.loads(base64.b64decode(json.load(res)['content']))==q
+              print('CVP_PRIVATE_RECEIPT_PERSISTED')
+          except Exception:raise SystemExit('CVP_PRIVATE_RECEIPT_BLOCKED') from None
+          PY
+      - name: Remove private temporary files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/cvp-replay"
