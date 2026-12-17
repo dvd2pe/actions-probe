@@ -66,7 +66,7 @@ jobs:
                   return x['sha'],r
               def load(p,optional=False):
                   sha,r=raw(p,optional);return sha,json.loads(r) if r is not None else None
-              for path,name,expected in [(omega+'decentralized_supervisor.py','decentralized_supervisor.py','a793b8a943e2439561572f6cc09f9141662caaa9'),(inst+'finance_reconciler_v2.py','finance_reconciler.py','9ecf4765ccb20af066361715f983a00522faabd3')]:
+              for path,name,expected in [(omega+'decentralized_supervisor.py','decentralized_supervisor.py','a793b8a943e2439561572f6cc09f9141662caaa9'),(inst+'finance_reconciler_v3.py','finance_reconciler.py','d7e5a0bf73bdfdd46b0bc1bcf50a491b82f4e47a'),(inst+'finance_decision_v1.py','finance_decision.py','4b582ff5cc73044d0f417067f7d7b580d4913466')]:
                   sha,r=raw(path);assert sha==expected;(d/name).write_bytes(r)
               sh,shadow=load(inst+'ledger.json');st,steering=load(inst+'steering.json');old,prior=load(inst+'operational-ledger.json',True)
               mb,market=load(ledger);rb,research=load(relay+'renewal-state.json');pb,proof=load(relay+'one-shot-ten-batch-proof.json')
@@ -81,7 +81,7 @@ jobs:
               chain=list(prior['chain']) if prior else []
               target=chain[-1]['run'] if chain else '50051016961'
               hop=market['poll']['hostedPaperBatch']['hop'];rid=market['poll']['hostedPaperBatch']['runId']
-              tail=[];seen=set();pub=os.environ['GITHUB_REPOSITORY'];gh=os.environ['GH_TOKEN']
+              tail=[];seen=set();decision_inputs={};pub=os.environ['GITHUB_REPOSITORY'];gh=os.environ['GH_TOKEN']
               for _ in range(32):
                   if rid==target:break
                   assert re.fullmatch('[0-9]{1,20}',rid) and rid not in seen;seen.add(rid)
@@ -101,17 +101,31 @@ jobs:
                       if f is not None:
                           assert f['schema']=='CVP_OMEGA_FINANCE_EXECUTOR_RECEIPT_V1' and f['project']=='finance' and f['epoch']==1
                           assert f['authorityBlob']=='47262973ec9227e0e1c8d3e698c01cfb526fc9e0' and f['scope']=='DELEGATED_PAPER_ONLY' and f['realEUR']==0 and f['certified'] is False
-                          assert api(pub,'/contents/.github/workflows/public-paper-recursion.yml?ref='+run['head_sha'],gh)['sha']=='17b4e235b3ff84104a1070a34a74c873edadb239'
+                          wb=api(pub,'/contents/.github/workflows/public-paper-recursion.yml?ref='+run['head_sha'],gh)['sha']
+                          assert wb in ('17b4e235b3ff84104a1070a34a74c873edadb239','1f30bf6da18ca72d157222780415b7861cb5f7ee')
                           assert re.fullmatch('[a-f0-9]{40}',f['steeringBlob'])
                           sb=api(repo,'/git/blobs/'+f['steeringBlob'],token);sr=base64.b64decode(sb['content'])
                           assert hashlib.sha1(b'blob '+str(len(sr)).encode()+b'\0'+sr).hexdigest()==f['steeringBlob']
                           sc=json.loads(sr);assert sc['schema']=='CVP_PROJECT_STEERING_V1' and sc['project']=='finance' and sc['paused'] is False and sc['revision']==f['steeringRevision']
                           item['authorityReceipt']=f
+                          item['horizonSeconds']=q['horizonSeconds']
+                          assert item['horizonSeconds'] in (60,300,900)
+                          def ts(v):return dt.datetime.fromisoformat(v.replace('Z','+00:00'))
+                          item['durationSeconds']=(ts(run['updated_at'])-ts(run['created_at'])).total_seconds()
+                          assert 0<item['durationSeconds']<3600
+                          p=q.get('omegaDecision')
+                          if p is not None:
+                              assert wb=='1f30bf6da18ca72d157222780415b7861cb5f7ee' and q['omegaDecisionStatus']=='APPLIED_COMPATIBILITY'
+                              parent=q['parent'];assert re.fullmatch('[0-9]{1,20}',parent)
+                              _,previous=load(root+'evidence/recursive/hosted-paper-'+parent+'-1.json')
+                              assert previous['runId']==parent and previous['hop']==hop-1 and previous['status']=='SETTLED' and previous['realEUR']==0
+                              decision_inputs[rid]=dict(hop=hop,parent=parent,horizon=q['horizonSeconds'],counts=previous['supervisor']['counts'],validPairs=previous['summary']['validPairs'],steeringRevision=f['steeringRevision'],authorityBlob=f['authorityBlob'],paperOnly=True)
+                              item['decisionReceipt']=p;item['selected']=q['supervisor']['selected']
                       tail.append(item)
                   rid=q['parent'];hop-=1
               assert rid==target
               tail.reverse();chain+=tail
-              data=dict(shadow=shadow,steering=steering,prior=prior,market=market,research=research,proof=proof,chain=chain,priority=priority,now=dt.datetime.now(dt.timezone.utc).isoformat())
+              data=dict(shadow=shadow,steering=steering,prior=prior,market=market,research=research,proof=proof,chain=chain,priority=priority,now=dt.datetime.now(dt.timezone.utc).isoformat(),newDecisionInputs=decision_inputs)
               (d/'input.json').write_text(json.dumps(data,allow_nan=False))
               (d/'meta.json').write_text(json.dumps(dict(shadow=sh,steering=st,prior=old,market=mb,research=rb,proof=pb)))
               print('OMEGA_FINANCE_INPUTS_VERIFIED')
