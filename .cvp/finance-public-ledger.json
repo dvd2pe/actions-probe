@@ -35,6 +35,14 @@
       "training_qualified": 0,
       "validation_qualified": 0,
       "locked": 0
+    },
+    {
+      "family": "crossasset_stress_recovery_v1",
+      "run": "49955330770",
+      "policies": 648,
+      "training_qualified": 0,
+      "validation_qualified": 0,
+      "locked": 0
     }
   ],
   "certified": 0,
