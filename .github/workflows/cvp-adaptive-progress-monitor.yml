@@ -41,7 +41,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import base64,datetime as dt,hashlib,json,math,os,re,statistics,urllib.request,urllib.parse,urllib.error
+          import base64,datetime as dt,hashlib,json,math,os,re,statistics,urllib.request,urllib.parse,urllib.error,time
           def digest(q):return hashlib.sha256(json.dumps(q,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
           def when(s):return dt.datetime.fromisoformat(s.replace('Z','+00:00'))
           try:
@@ -84,7 +84,12 @@ jobs:
                   assert str(r['id'])==rid and r['head_repository']['full_name']==pub and r['head_branch']=='public-feed-recursion-test' and r['run_attempt']==1
                   assert r['path']=='.github/workflows/cvp-private-finance-renewal.yml'
                   if r['status']!='completed':
-                      print('CVP_FORECAST_WAIT_COMPLETION');raise SystemExit(0)
+                      for _ in range(12):
+                          time.sleep(3)
+                          r=api(pub,'/actions/runs/'+rid,gh)
+                          if r['status']=='completed':break
+                      if r['status']!='completed':
+                          print('CVP_FORECAST_WAIT_COMPLETION');raise SystemExit(0)
                   assert r['conclusion']=='success'
                   assert a['auditCommit']==r['head_sha']
                   js=api(pub,'/actions/runs/'+rid+'/jobs',gh)['jobs']
@@ -99,7 +104,10 @@ jobs:
               chain.reverse()
               if s['parent']!=prior:
                   _,last=read('audit-'+s['parent']+'.json')
-                  assert last['stateDigest']==digest(s)
+                  if last['stateDigest']!=digest(s):
+                      retirement=s.get('lastRetirement',{})
+                      assert retirement.get('sourceRun')==s['parent'] and retirement.get('priorStateDigest')==last['stateDigest'] and s['lastQualified']==0
+                      assert retirement.get('realEUR')==0 and retirement.get('certified') is False
               if s['status']=='READY' and not c['paused']:
                   remaining=(6-len(s['frontierHistory']))+max(0,c['maxCompositionBatches']-len(s['compositionHistory']))
               else:remaining=0
@@ -108,12 +116,20 @@ jobs:
               sample=times if len(times)>=3 else fallback+times
               ordered=sorted(sample);median=statistics.median(sample);p90=ordered[math.ceil(.9*len(ordered))-1]
               q=dict(schema='CVP_MEASURED_PROGRESS_FORECAST_V1',asOf=dt.datetime.now(dt.timezone.utc).isoformat(),checkpointBlob=sh,controlBlob=ch,checkpointStatus=s['status'],parent=s['parent'],auditedPolicies=s['auditedPolicies'],newConsecutiveAuditedBatches=len(chain) if anchored else None,tenBatchProof=anchored and len(chain)>=10,chain=chain,remainingBatches=remaining,medianBatchSeconds=median,p90BatchSeconds=p90,measuredBatchSample=len(sample),engineeringEtaSeconds=remaining*median if remaining else None,engineeringEtaConservativeSeconds=remaining*p90 if remaining else None,economicEtaSeconds=None,economicEtaReason='NO_CERTIFIED_RETURN_TRAJECTORY',realEUR=0,certified=False,scope='HISTORICAL_RESEARCH_THROUGHPUT_ONLY')
-              assert read('renewal-state.json')[0]==sh and read('control.json')[0]==ch
+              if read('renewal-state.json')[0]!=sh or read('control.json')[0]!=ch:
+                  print('CVP_FORECAST_SUPERSEDED');raise SystemExit(0)
               try:old,previous=read('forecast.json')
               except urllib.error.HTTPError as ex:
                   if ex.code!=404:raise
                   old=None
               put('forecast.json',q,old)
+              if q['tenBatchProof']:
+                  try:_,proof=read('one-shot-ten-batch-proof.json')
+                  except urllib.error.HTTPError as ex:
+                      if ex.code!=404:raise
+                      put('one-shot-ten-batch-proof.json',q)
+                  else:assert proof['tenBatchProof'] is True and proof['realEUR']==0 and proof['certified'] is False
+                  print('CVP_TEN_BATCH_CHAIN_VERIFIED')
               print('CVP_PRIVATE_FORECAST_UPDATED')
           except Exception:raise SystemExit('CVP_PRIVATE_FORECAST_BLOCKED') from None
           PY
