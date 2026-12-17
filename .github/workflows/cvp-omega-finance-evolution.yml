@@ -49,8 +49,12 @@ jobs:
                       raise
                   r=base64.b64decode(x['content']);assert len(r)<4000000 and x['sha']==hashlib.sha1(b'blob '+str(len(r)).encode()+b'\0'+r).hexdigest()
                   return x['sha'],r
-              for name,local,pin in [('evolution_planner_v3.py','planner.py','411e5933d2a6cad92afdd8e545bc7eb8593c911d'),('finance_decision_v1.py','decision.py','4b582ff5cc73044d0f417067f7d7b580d4913466')]:
+              for name,local,pin in [('evolution_planner_v4.py','planner.py','e00cdebe8d62a42806cbaa85609a09f114ec5f3d'),('cpu_pool_tournament_v1.py','pool_tournament.py','74001f98be21c296776330a22874b46249befb07'),('glm_hypothesis_training_v1.py','research.py','32350f7ddf6112823a0e6f90854677f03beee57f'),('finance_decision_v1.py','decision.py','4b582ff5cc73044d0f417067f7d7b580d4913466')]:
                   sha,r=raw(name);assert sha==pin;(d/local).write_bytes(r)
+              for name,local,pin in [('research/glm-public-hypothesis-50078173335.json','model-receipt.json','0478b41a445a180a1972e9762159c9ac549baac6'),('research/glm-training-50078638548.json','baseline-receipt.json','fa7da6015a68063b2b10a6ae24ef854f87e5eb0a'),('research/glm-training-50078173335-audit.json','baseline-audit.json','55a4b6c24ae9df90d269d69092c98884ba3000c8')]:
+                  sha,r=raw(name);assert sha==pin;(d/local).write_bytes(r)
+              audit=json.loads((d/'baseline-audit.json').read_text())
+              assert audit['replayEqual'] is True and audit['run']=='50078638548' and audit['receiptBlob']=='fa7da6015a68063b2b10a6ae24ef854f87e5eb0a' and audit['scope']=='TRAINING_ONLY' and audit['certified'] is False
               lb,l=raw('operational-ledger.json');sb,s=raw('steering.json');pb,p=raw('evolution-state.json',True)
               prior=json.loads(p) if p else None
               transport=dict(directBindingPresent=os.environ.get('MODAL_DIRECT_AVAILABLE')=='true',oidcTrustAndAudiencePresent=os.environ.get('MODAL_OIDC_AVAILABLE')=='true',lastRequestedDay=prior.get('transportLastRequestedDay') if prior else None,utcDay=dt.datetime.now(dt.timezone.utc).date().isoformat())
@@ -72,14 +76,29 @@ jobs:
           a=run(['planner.py'],data);assert a==run(['planner.py'],data)
           p=json.loads(a);selected=p['selected'];p['executed']=None
           if selected and selected['task']!='REMOTE_AUTHORITY_QA':
-              task=selected['task'];assert task in ('AUTHORITY_QA','DECISION_QA')
+              task=selected['task'];assert task in ('AUTHORITY_QA','DECISION_QA','EVOLUTION_POOL')
               try:
                   if task=='AUTHORITY_QA':
                       x=run(['-c',"import sys,json;sys.path.insert(0,'.');from planner import authority_qa;print(json.dumps(authority_qa(),sort_keys=True))"])
                       assert x==run(['-c',"import sys,json;sys.path.insert(0,'.');from planner import authority_qa;print(json.dumps(authority_qa(),sort_keys=True))"])
                       receipt=json.loads(x)
-                  else:
+                  elif task=='DECISION_QA':
                       run(['decision.py','--test']);receipt=dict(scope='PINNED_DECISION_CONTRACT_TESTS_ONLY',productionVerified=False)
+                  else:
+                      run(['-c',"import sys,unittest;sys.path.insert(0,'.');import pool_tournament as p;assert unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromModule(p)).wasSuccessful()"])
+                      receipt=json.loads(run(['-c',"import sys,json;sys.path.insert(0,'.');import pool_tournament as p;print(json.dumps(p.run(),sort_keys=True,allow_nan=False))"]))
+                      # Every engine must agree with the previously independently audited real research result.
+                      import hashlib,statistics
+                      baseline=json.loads((d/'baseline-receipt.json').read_text())['result']['screened']
+                      expected=hashlib.sha256(json.dumps(baseline,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
+                      assert receipt['baselineDigest']==receipt['selectedOutputDigest']==receipt['recoveredOutputDigest']==expected
+                      assert receipt['injectedWorkerFailureRecovered'] is True and receipt['policies']==12 and receipt['certified'] is False and receipt['realEUR']==0
+                      assert set(receipt['equivalence'])==set(receipt['samplesSeconds'])==set(receipt['medianSeconds'])
+                      assert all(v==expected for v in receipt['equivalence'].values())
+                      assert all(len(v)==3 and min(v)>0 for v in receipt['samplesSeconds'].values())
+                      assert all(abs(statistics.median(v)-receipt['medianSeconds'][k])<.000001 for k,v in receipt['samplesSeconds'].items())
+                      assert receipt['selected'] in receipt['equivalence'] and receipt['productionWidePoolCertified'] is False
+                      print('OMEGA_CPU_POOL_REAL_TOURNAMENT_PASS')
                   result=dict(status='QA_PASS',receipt=receipt)
               except (subprocess.SubprocessError,AssertionError,ValueError):
                   result=dict(status='QA_FAILED',receipt=dict(scope='ISOLATED_QA_FAILURE_NO_PROMOTION'))
