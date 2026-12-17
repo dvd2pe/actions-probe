@@ -1,0 +1,108 @@
+name: OMEGA Finance independent settlement audit
+on:
+  push:
+    branches: [public-feed-recursion-test]
+    paths: ['.github/workflows/cvp-omega-settlement-independent-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: omega-finance-settlement-independent-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository == 'dvd2pe/actions-probe' && github.ref == 'refs/heads/public-feed-recursion-test' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    environment: private-ledger-bridge
+    timeout-minutes: 5
+    steps:
+      - name: Fetch independently pinned source receipts
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,hashlib,json,os,pathlib,re,urllib.request,urllib.parse,concurrent.futures as cf
+          try:
+              cfg=json.loads(os.environ['BRIDGE_CONFIG']);repo,ref,ledger=[cfg[k] for k in ('repo','ref','ledger')]
+              assert re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ref)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ledger) and not ledger.startswith('/') and '..' not in ledger.split('/') and ledger.endswith('/GVP_STATUS.json')
+              def api(p):
+                  req=urllib.request.Request('https://api.github.com/repos/'+repo+p,headers={'Authorization':'Bearer '+os.environ['BRIDGE_TOKEN'],'Accept':'application/vnd.github+json','User-Agent':'omega-settlement-audit'})
+                  with urllib.request.urlopen(req,timeout=20) as res:return json.load(res)
+              assert api('')['private'] is True
+              root=ledger.rsplit('/',1)[0]+'/';inst=root+'evidence/compute-relay/decentralized-omega-v1/instances/finance/'
+              def raw(p):
+                  x=api('/contents/'+urllib.parse.quote(p,safe='/')+'?ref='+urllib.parse.quote(ref,safe=''))
+                  b=base64.b64decode(x['content']);assert x['sha']==hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()
+                  return x['sha'],b
+              d=pathlib.Path(os.environ['RUNNER_TEMP'])/'omega-settlement-audit';d.mkdir(mode=0o700)
+              cb,c=raw(inst+'settlement_independent_audit_v1.py');assert cb=='3de613757912f689e0f5709bfbb6802c4b6241fb'
+              (d/'audit.py').write_bytes(c)
+              lb,l=raw(inst+'operational-ledger.json');l=json.loads(l)
+              assert l['project']=='finance' and l['realEUR']==0 and l['certified'] is False
+              selected=[v for v in l['chain'] if v.get('authorityReceipt') is not None][-32:]
+              assert len(selected)>=20 and all(v['workflowSuccess'] is True and v['realEUR']==0 and v['status']=='SETTLED' for v in selected)
+              def fetch(v):
+                  assert re.fullmatch('[0-9]{1,20}',v['run'])
+                  b,q=raw(root+'evidence/recursive/hosted-paper-'+v['run']+'-1.json')
+                  q=json.loads(q);assert b==v['blob'] and q['runId']==v['run'] and q['hop']==v['hop'] and q['omegaAuthority']==v['authorityReceipt']
+                  return q
+              with cf.ThreadPoolExecutor(max_workers=4) as pool:rows=list(pool.map(fetch,selected))
+              (d/'inputs.json').write_text(json.dumps(rows,allow_nan=False))
+              (d/'meta.json').write_text(json.dumps(dict(sourceBlob=lb,codeBlob=cb,sourceGeneration=l['generation'],evidence=[dict(run=v['run'],hop=v['hop'],blob=v['blob']) for v in selected])))
+              print('OMEGA_SETTLEMENT_AUDIT_INPUTS_VERIFIED')
+          except Exception:raise SystemExit('OMEGA_SETTLEMENT_AUDIT_INPUT_BLOCKED') from None
+          PY
+      - name: Recompute modeled fills, fees, depth, timing and summary without credentials
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json,os,pathlib,subprocess
+          d=pathlib.Path(os.environ['RUNNER_TEMP'])/'omega-settlement-audit';env={'PATH':os.environ['PATH'],'HOME':str(d)}
+          t=subprocess.run(['python3','-I',str(d/'audit.py'),'--test'],cwd=d,env=env,capture_output=True,timeout=20)
+          assert t.returncode==0
+          r=subprocess.run(['python3','-I',str(d/'audit.py')],input=(d/'inputs.json').read_bytes(),cwd=d,env=env,capture_output=True,timeout=30)
+          if r.returncode:raise SystemExit('OMEGA_SETTLEMENT_RECONSTRUCTION_MISMATCH')
+          q=json.loads(r.stdout);assert q['realEUR']==0 and q['certified'] is False and q['batches']>=20
+          (d/'result.json').write_text(json.dumps(q,sort_keys=True,allow_nan=False))
+          print('OMEGA_SETTLEMENT_INDEPENDENT_RECONSTRUCTION_PASS')
+          PY
+      - name: Persist immutable private audit
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,json,os,pathlib,re,urllib.request,urllib.parse,urllib.error,time
+          try:
+              cfg=json.loads(os.environ['BRIDGE_CONFIG']);repo,ref,ledger=[cfg[k] for k in ('repo','ref','ledger')]
+              d=pathlib.Path(os.environ['RUNNER_TEMP'])/'omega-settlement-audit';rid=os.environ['GITHUB_RUN_ID'];assert re.fullmatch('[0-9]{1,20}',rid)
+              payload=dict(run=rid,meta=json.loads((d/'meta.json').read_text()),result=json.loads((d/'result.json').read_text()))
+              path=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/decentralized-omega-v1/instances/finance/qa/settlement-audit-'+rid+'.json'
+              h={'Authorization':'Bearer '+os.environ['BRIDGE_TOKEN'],'Accept':'application/vnd.github+json','User-Agent':'omega-settlement-audit'}
+              url='https://api.github.com/repos/'+repo+'/contents/'+urllib.parse.quote(path,safe='/')
+              def read():
+                  with urllib.request.urlopen(urllib.request.Request(url+'?ref='+urllib.parse.quote(ref,safe=''),headers=h),timeout=20) as res:return json.loads(base64.b64decode(json.load(res)['content']))
+              body={'message':'[skip ci] independent paper settlement audit','branch':ref,'content':base64.b64encode(json.dumps(payload,sort_keys=True,allow_nan=False).encode()).decode()}
+              for retry in range(4):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url,data=json.dumps(body).encode(),method='PUT',headers=h),timeout=25) as res:assert res.status==201
+                      break
+                  except urllib.error.HTTPError as ex:
+                      if ex.code not in (409,422,429,502,503,504) or retry==3:raise
+                      try:assert read()==payload;break
+                      except urllib.error.HTTPError as miss:
+                          if miss.code!=404:raise
+                      time.sleep(2**retry)
+              assert read()==payload
+              print('OMEGA_SETTLEMENT_PRIVATE_AUDIT_VERIFIED')
+          except Exception:raise SystemExit('OMEGA_SETTLEMENT_PERSIST_BLOCKED') from None
+          PY
+      - name: Remove private files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/omega-settlement-audit"
