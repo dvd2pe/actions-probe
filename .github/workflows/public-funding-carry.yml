@@ -1,0 +1,124 @@
+name: CVP public funding carry laboratory
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-funding-carry.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        symbol: [BTCUSDT, ETHUSDT]
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      SYMBOL: ${{ matrix.symbol }}
+    steps:
+      - name: Verify spot perpetual and funding archives
+        run: |
+          python3 - <<'PY'
+          import bisect,calendar,csv,datetime,hashlib,io,itertools,json,math,os,statistics,urllib.request,zipfile
+          S=os.environ['SYMBOL'];today=datetime.datetime.now(datetime.timezone.utc)
+          def log(k,v):print(k,json.dumps(v,allow_nan=False),flush=True)
+          def fetch(url):
+              with urllib.request.urlopen(url,timeout=40) as r:return r.read(64*1024*1024+1)
+          def archive(path,fn):
+              url='https://data.binance.vision/data/'+path+'/'+fn+'.zip'
+              raw=fetch(url);assert len(raw)<=64*1024*1024
+              assert hashlib.sha256(raw).hexdigest()==fetch(url+'.CHECKSUM').decode().split()[0].lower()
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  assert len(z.namelist())==1
+                  with z.open(z.namelist()[0]) as f:return list(csv.reader(io.TextIOWrapper(f)))
+          def stamp(v):
+              t=int(v);return t//1000 if t>10**14 else t
+          spot={};perp={};fund={}
+          for k in range(12,0,-1):
+              y,m=divmod(today.year*12+today.month-1-k,12);m+=1;month=f'{y:04d}-{m:02d}'
+              for kind,d in [('spot',spot),('futures/um',perp)]:
+                  rows=archive(f'{kind}/monthly/klines/{S}/1h',f'{S}-1h-{month}')
+                  parsed=[(stamp(x[0]),float(x[1]),float(x[4])) for x in rows if x and x[0].isdigit()]
+                  assert len(parsed)==24*calendar.monthrange(y,m)[1],(kind,month,len(parsed))
+                  assert all(o>0 and c>0 and math.isfinite(o+c) for _,o,c in parsed)
+                  assert all(t not in d for t,_,_ in parsed)
+                  d.update({t:(o,c) for t,o,c in parsed})
+              rows=archive(f'futures/um/monthly/fundingRate/{S}',f'{S}-fundingRate-{month}')
+              header=[x.strip().lower() for x in rows[0]]
+              assert {'calc_time','funding_interval_hours','last_funding_rate'}<=set(header),header
+              for x in rows[1:]:
+                  d=dict(zip(header,x));t=stamp(d['calc_time']);r=float(d['last_funding_rate']);interval=float(d['funding_interval_hours'])
+                  assert t not in fund and math.isfinite(r) and abs(r)<.1 and 0<interval<=24
+                  fund[t]=(r,interval)
+          ts=sorted(spot);assert ts==sorted(perp) and all(b-a==3600000 for a,b in zip(ts,ts[1:]))
+          ft=sorted(fund);assert len(ft)>=300
+          assert ft[0]>=ts[0] and ft[-1]<ts[-1]+3600000 and ft[0]-ts[0]<=86400000 and ts[-1]-ft[-1]<=86400000
+          assert max(b-a for a,b in zip(ft,ft[1:]))<=86460000
+          log('CARRY_HISTORY',dict(symbol=S,hours=len(ts),funding_events=len(ft),positive_funding=sum(fund[t][0]>0 for t in ft),max_funding_gap_h=max(b-a for a,b in zip(ft,ft[1:]))/3600000))
+          n=len(ts);t=int(.45*n);u=int(.60*n)
+          # Fixed quantities in both legs, each initially 0.5 of virtual equity.
+          # Funding estimated from perpetual hourly open nearest previous event;
+          # exact mark price, margin/liquidation, financing, fees not verified.
+          def trade(a,b):
+              sa,pa=spot[ts[a]][0],perp[ts[a]][0]
+              basis=.5*(spot[ts[b]][0]/sa-perp[ts[b]][0]/pa)
+              lo=bisect.bisect_right(ft,ts[a]);hi=bisect.bisect_left(ft,ts[b])
+              carry=0.
+              for f in ft[lo:hi]:
+                  j=bisect.bisect_right(ts,f)-1
+                  carry+=.5*perp[ts[j]][0]/pa*fund[f][0]
+              # Avoid funding events near entry/exit where settlement order is ambiguous.
+              if any(abs(f-ts[a])<=60000 for f in ft[max(0,lo-1):lo+1]) or any(abs(f-ts[b])<=60000 for f in ft[max(0,hi-1):hi+1]):return None
+              return basis,carry
+          features={}
+          for i in range(24,n-2):
+              # Last funding known strictly before signal timestamp, plus prior closed basis.
+              j=bisect.bisect_left(ft,ts[i])-1
+              for k in (1,3,9):
+                  if j<k-1:continue
+                  r=statistics.mean(fund[f][0]*8/fund[f][1] for f in ft[j-k+1:j+1])
+                  features[i,k]=(r,perp[ts[i-1]][1]/spot[ts[i-1]][1]-1)
+          cache={}
+          def ledger(lo,hi,k,threshold,basemin,hold):
+              out=[];i=max(24,lo)
+              while i+2+hold<hi:
+                  f=features.get((i,k))
+                  if f is None or f[0]<threshold or f[1]<basemin:i+=1;continue
+                  a=i+2;b=a+hold
+                  if (a,b) not in cache:cache[a,b]=trade(a,b)
+                  r=cache[a,b]
+                  if r is None:i+=1;continue
+                  out.append((ts[a],ts[b],r[0],r[1]));i=b
+              return out
+          def metric(rs,cost):
+              x=[r[2]+r[3]-cost for r in rs];n=len(x);g=sum(a for a in x if a>0);l=-sum(a for a in x if a<0)
+              eq=peak=1.;dd=0
+              for a in x:eq*=1+a;peak=max(peak,eq);dd=max(dd,1-eq/peak)
+              return dict(n=n,win=sum(a>0 for a in x)/n if n else None,net_pct=(eq-1)*100,pf=g/l if l else None,dd_pct=dd*100,funding_sum_pct=sum(r[3] for r in rs)*100,basis_sum_pct=sum(r[2] for r in rs)*100)
+          def good(m,minn):
+              return m['n']>=minn and m['win']>=.75 and m['net_pct']>0 and (m['pf'] is None or m['pf']>=1.2) and m['dd_pct']<=10
+          tested=0;trpass=0;selected=[];best={};sensitivity={str(bp):0 for bp in (9,24,39)}
+          for p in itertools.product((1,3,9),(0.,.00005,.0001,.0002),(-.001,0.,.001),(24,48,72,168)):
+              tested+=1
+              rr=ledger(0,t,*p)
+              for bp in (9,24,39):
+                  m=metric(rr,bp/10000)
+                  if good(m,30):sensitivity[str(bp)]+=1
+              tr=metric(rr,.0039)
+              if tr['n']>=30 and (p[-1] not in best or tr['net_pct']>best[p[-1]][0]):best[p[-1]]=(tr['net_pct'],p,tr)
+              if not good(tr,30):continue
+              trpass+=1
+              va=metric(ledger(t,u,*p),.0039)
+              if good(va,10):selected.append((va['net_pct'],p,tr,va))
+          for _,p,tr in best.values():log('CARRY_DIAGNOSTIC',dict(symbol=S,policy=p,training=tr))
+          frozen={}
+          for x in selected:
+              hold=x[1][-1]
+              if hold not in frozen or x[0]>frozen[hold][0]:frozen[hold]=x
+          results=[]
+          for _,p,tr,va in frozen.values():
+              rr=ledger(u,n,*p);row=dict(policy=p,train=tr,validation=va,test=metric(rr,.0024),stress=metric(rr,.0039))
+              results.append(row);log('CARRY_RESULT',row)
+          log('CARRY_SUMMARY',dict(symbol=S,policies=tested,training_qualified_by_cost=sensitivity,training_pass=trpass,validation_pass=len(selected),locked_test=len(results),positive_75_min30=sum(good(r['test'],30) and good(r['stress'],30) for r in results),certified=0))
+          PY
