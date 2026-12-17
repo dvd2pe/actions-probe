@@ -66,7 +66,7 @@ jobs:
                   return x['sha'],r
               def load(p,optional=False):
                   sha,r=raw(p,optional);return sha,json.loads(r) if r is not None else None
-              for path,name,expected in [(omega+'decentralized_supervisor.py','decentralized_supervisor.py','a793b8a943e2439561572f6cc09f9141662caaa9'),(inst+'finance_reconciler_v8.py','finance_reconciler.py','4fed5f84a4b593b06fa26fccc9c9f2dd81d1c426'),(inst+'wallclock_diagnostics_v1.py','wallclock_diagnostics.py','88b03727cc5e4f84fa2ff818d77620ebc94f2951'),(inst+'timing_tournament_v1.py','timing_tournament.py','078b36c0abf4f241a70818d970eddb5fac7358ed'),(inst+'finance_decision_v1.py','finance_decision.py','4b582ff5cc73044d0f417067f7d7b580d4913466')]:
+              for path,name,expected in [(omega+'decentralized_supervisor.py','decentralized_supervisor.py','a793b8a943e2439561572f6cc09f9141662caaa9'),(inst+'finance_reconciler_v9.py','finance_reconciler.py','51a0f9a465d64c2f91c7bb75861b2f3e4464389c'),(inst+'wallclock_diagnostics_v1.py','wallclock_diagnostics.py','88b03727cc5e4f84fa2ff818d77620ebc94f2951'),(inst+'timing_tournament_v1.py','timing_tournament.py','078b36c0abf4f241a70818d970eddb5fac7358ed'),(inst+'finance_decision_v1.py','finance_decision.py','4b582ff5cc73044d0f417067f7d7b580d4913466')]:
                   sha,r=raw(path);assert sha==expected;(d/name).write_bytes(r)
               sh,shadow=load(inst+'ledger.json');st,steering=load(inst+'steering.json');old,prior=load(inst+'operational-ledger.json',True)
               mb,market=load(ledger);rb,research=load(relay+'renewal-state.json');pb,proof=load(relay+'one-shot-ten-batch-proof.json')
@@ -102,12 +102,21 @@ jobs:
                           assert f['schema']=='CVP_OMEGA_FINANCE_EXECUTOR_RECEIPT_V1' and f['project']=='finance' and f['epoch']==1
                           assert f['authorityBlob']=='47262973ec9227e0e1c8d3e698c01cfb526fc9e0' and f['scope']=='DELEGATED_PAPER_ONLY' and f['realEUR']==0 and f['certified'] is False
                           wb=api(pub,'/contents/.github/workflows/public-paper-recursion.yml?ref='+run['head_sha'],gh)['sha']
-                          assert wb in ('17b4e235b3ff84104a1070a34a74c873edadb239','1f30bf6da18ca72d157222780415b7861cb5f7ee')
+                          assert wb in ('17b4e235b3ff84104a1070a34a74c873edadb239','1f30bf6da18ca72d157222780415b7861cb5f7ee','0c3cba13c14f719108869edc41c1e164deda4da1')
                           assert re.fullmatch('[a-f0-9]{40}',f['steeringBlob'])
                           sb=api(repo,'/git/blobs/'+f['steeringBlob'],token);sr=base64.b64decode(sb['content'])
                           assert hashlib.sha1(b'blob '+str(len(sr)).encode()+b'\0'+sr).hexdigest()==f['steeringBlob']
                           sc=json.loads(sr);assert sc['schema']=='CVP_PROJECT_STEERING_V1' and sc['project']=='finance' and sc['paused'] is False and sc['revision']==f['steeringRevision']
                           item['authorityReceipt']=f
+                          if wb=='0c3cba13c14f719108869edc41c1e164deda4da1':
+                              lease=q['omegaLease'];rr=lease['record']
+                              assert lease['path']=='leases/paper-hop-'+str(hop)+'.json' and re.fullmatch('[a-f0-9]{40}',lease['blob'])
+                              lb,lr=load(inst+lease['path'])
+                              assert lb==lease['blob'] and lr==rr
+                              assert rr['schema']=='OMEGA_FINANCE_PAPER_HOP_LEASE_V1' and rr['project']=='finance' and rr['epoch']==1 and rr['owner']==rid and rr['hop']==hop and rr['parent']==q['parent']
+                              assert rr['attempt']=='1' and type(rr['recovery']) is int and 0<=rr['recovery']<=2
+                              assert rr['authorityBlob']==f['authorityBlob'] and rr['steeringBlob']==f['steeringBlob'] and rr['scope']=='DELEGATED_PAPER_ONLY' and rr['realEUR']==0 and rr['certified'] is False
+                              item['leaseReceipt']=lease
                           item['horizonSeconds']=q['horizonSeconds']
                           assert item['horizonSeconds'] in (60,300,900)
                           def ts(v):return dt.datetime.fromisoformat(v.replace('Z','+00:00'))
@@ -115,7 +124,7 @@ jobs:
                           assert 0<item['durationSeconds']<3600
                           p=q.get('omegaDecision')
                           if p is not None:
-                              assert wb=='1f30bf6da18ca72d157222780415b7861cb5f7ee' and q['omegaDecisionStatus']=='APPLIED_COMPATIBILITY'
+                              assert wb in ('1f30bf6da18ca72d157222780415b7861cb5f7ee','0c3cba13c14f719108869edc41c1e164deda4da1') and q['omegaDecisionStatus']=='APPLIED_COMPATIBILITY'
                               parent=q['parent'];assert re.fullmatch('[0-9]{1,20}',parent)
                               _,previous=load(root+'evidence/recursive/hosted-paper-'+parent+'-1.json')
                               assert previous['runId']==parent and previous['hop']==hop-1 and previous['status']=='SETTLED' and previous['realEUR']==0
