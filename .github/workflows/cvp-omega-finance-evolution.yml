@@ -172,7 +172,8 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import base64,json,os,pathlib,urllib.request,urllib.parse,urllib.error
+          import base64,json,os,pathlib,time,urllib.request,urllib.parse,urllib.error
+          stage='LOAD'
           try:
               cfg=json.loads(os.environ['BRIDGE_CONFIG']);repo,ref,ledger=[cfg[k] for k in ('repo','ref','ledger')]
               d=pathlib.Path(os.environ['RUNNER_TEMP'])/'omega-evolution';m=json.loads((d/'meta.json').read_text());q=json.loads((d/'output.json').read_text())
@@ -192,12 +193,27 @@ jobs:
               q['run']=os.environ['GITHUB_RUN_ID']
               payload={'message':'[skip ci] private bounded evolution checkpoint','branch':ref,'content':base64.b64encode(json.dumps(q,sort_keys=True,allow_nan=False).encode()).decode()}
               if old:payload['sha']=old['sha']
-              with urllib.request.urlopen(urllib.request.Request(url('evolution-state.json'),data=json.dumps(payload).encode(),method='PUT',headers=h),timeout=30) as res:assert res.status in (200,201)
+              stage='CAS_WRITE'
+              for retry in range(5):
+                  assert get('steering.json')['sha']==m['steering']
+                  current=get('evolution-state.json',True)
+                  if current and json.loads(base64.b64decode(current['content']))==q:break
+                  if (current['sha'] if current else None)!=m['prior']:
+                      print('OMEGA_EVOLUTION_SUPERSEDED_NO_OVERWRITE');raise SystemExit(0)
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url('evolution-state.json'),data=json.dumps(payload).encode(),method='PUT',headers=h),timeout=30) as res:assert res.status in (200,201)
+                      break
+                  except (urllib.error.HTTPError,TimeoutError) as ex:
+                      if isinstance(ex,urllib.error.HTTPError) and ex.code not in (409,429,502,503,504):raise
+                      if retry==4:raise
+                      print('OMEGA_EVOLUTION_CAS_RETRY');time.sleep(min(4,2**retry))
+              stage='REREAD'
               assert json.loads(base64.b64decode(get('evolution-state.json')['content']))==q
+              stage='OUTPUTS'
               again=q['executed'] is not None and q['history'][q['executed']]['status']=='QA_PASS'
               with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('again='+str(again).lower()+'\nremote='+str(again and q['executed']=='REMOTE_AUTHORITY_QA').lower()+'\ntransport='+str(q['transportRecheckRequested']).lower()+'\n')
               print('OMEGA_EVOLUTION_CHECKPOINT_VERIFIED')
-          except Exception:raise SystemExit('OMEGA_EVOLUTION_PERSIST_BLOCKED') from None
+          except Exception as ex:raise SystemExit('OMEGA_EVOLUTION_PERSIST_BLOCKED_'+stage+'_'+type(ex).__name__) from None
           PY
       - name: Remove private temporary inputs
         if: always()
