@@ -1,0 +1,190 @@
+name: OMEGA Finance GLM hypothesis training
+on:
+  push:
+    branches: [public-feed-recursion-test]
+    paths: ['.github/workflows/cvp-omega-glm-hypothesis-training.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: omega-finance-glm-hypothesis-training-50078173335
+  cancel-in-progress: false
+jobs:
+  screen:
+    if: github.repository == 'dvd2pe/actions-probe' && github.ref == 'refs/heads/public-feed-recursion-test' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    environment: private-ledger-bridge
+    steps:
+      - name: Fetch pinned private research contract
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,hashlib,json,os,pathlib,re,urllib.request,urllib.parse,urllib.error
+          try:
+              token=os.environ['BRIDGE_TOKEN'];cfg=json.loads(os.environ['BRIDGE_CONFIG']);repo,ref,ledger=[cfg[k] for k in ('repo','ref','ledger')]
+              assert re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ref)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ledger) and not ledger.startswith('/') and '..' not in ledger.split('/') and ledger.endswith('/GVP_STATUS.json')
+              def api(p):
+                  req=urllib.request.Request('https://api.github.com/repos/'+repo+p,headers={'Authorization':'Bearer '+token,'Accept':'application/vnd.github+json','User-Agent':'omega-fresh-intraday'})
+                  with urllib.request.urlopen(req,timeout=20) as res:return json.load(res)
+              assert api('')['private'] is True
+              root=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/decentralized-omega-v1/instances/finance/'
+              d=pathlib.Path(os.environ['RUNNER_TEMP'])/'omega-glm-training';d.mkdir(mode=0o700)
+              def raw(p,optional=False):
+                  try:x=api('/contents/'+urllib.parse.quote(root+p,safe='/')+'?ref='+urllib.parse.quote(ref,safe=''))
+                  except urllib.error.HTTPError as ex:
+                      if optional and ex.code==404:return None,None
+                      raise
+                  r=base64.b64decode(x['content']);assert len(r)<4000000 and x['sha']==hashlib.sha1(b'blob '+str(len(r)).encode()+b'\0'+r).hexdigest()
+                  return x['sha'],r
+              sb,s=raw('steering.json');s=json.loads(s);assert s['project']=='finance' and s['schema']=='CVP_PROJECT_STEERING_V1'
+              ab,a=raw('authority.json');assert ab=='47262973ec9227e0e1c8d3e698c01cfb526fc9e0';a=json.loads(a);assert a['realEUR']==0 and a['paperOnly'] is True
+              old,_=raw('research/glm-training-202612-audit.json',True)
+              if s['paused'] or old:raise SystemExit('OMEGA_GLM_TRAINING_PAUSED_OR_ALREADY_AUDITED')
+              sha,r=raw('glm_hypothesis_training_v1.py');assert sha=='32350f7ddf6112823a0e6f90854677f03beee57f';(d/'research.py').write_bytes(r)
+              model_blob,model_raw=raw('research/glm-public-hypothesis-50078173335.json')
+              assert model_blob=='0478b41a445a180a1972e9762159c9ac549baac6'
+              (d/'model-receipt.json').write_bytes(model_raw)
+              (d/'meta.json').write_text(json.dumps(dict(steeringBlob=sb,authorityBlob=ab,codeBlob=sha,modelBlob=model_blob,modelRun='50078173335')))
+              print('OMEGA_GLM_TRAINING_INPUTS_VERIFIED')
+          except Exception:raise SystemExit('OMEGA_GLM_TRAINING_INPUT_BLOCKED') from None
+          PY
+      - name: Run fresh research on public exchange archives with no credentials
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json,os,pathlib,subprocess
+          d=pathlib.Path(os.environ['RUNNER_TEMP'])/'omega-glm-training';env={'PATH':os.environ['PATH'],'HOME':str(d)}
+          test=subprocess.run(['python3','-I',str(d/'research.py'),'--test'],cwd=d,env=env,capture_output=True,timeout=30)
+          assert test.returncode==0
+          r=subprocess.run(['python3','-I',str(d/'research.py')],cwd=d,env=env,capture_output=True,timeout=270)
+          if r.returncode:raise SystemExit('OMEGA_GLM_TRAINING_ARCHIVE_OR_SCREEN_BLOCKED')
+          q=json.loads(r.stdout);assert q['policies']==12 and q['realEUR']==0 and q['certified'] is False
+          (d/'result.json').write_text(json.dumps(q,sort_keys=True,allow_nan=False))
+          print('OMEGA_GLM_TRAINING_RESEARCH_PASS')
+          PY
+      - name: Persist private research receipt
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,json,os,pathlib,re,urllib.request,urllib.parse,time,urllib.error
+          try:
+              cfg=json.loads(os.environ['BRIDGE_CONFIG']);repo,ref,ledger=[cfg[k] for k in ('repo','ref','ledger')]
+              d=pathlib.Path(os.environ['RUNNER_TEMP'])/'omega-glm-training';m=json.loads((d/'meta.json').read_text());q=json.loads((d/'result.json').read_text());rid=os.environ['GITHUB_RUN_ID'];assert re.fullmatch('[0-9]{1,20}',rid)
+              root=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/decentralized-omega-v1/instances/finance/'
+              h={'Authorization':'Bearer '+os.environ['BRIDGE_TOKEN'],'Accept':'application/vnd.github+json','User-Agent':'omega-fresh-intraday'}
+              def url(p):return 'https://api.github.com/repos/'+repo+'/contents/'+urllib.parse.quote(root+p,safe='/')
+              def read(p):
+                  with urllib.request.urlopen(urllib.request.Request(url(p)+'?ref='+urllib.parse.quote(ref,safe='/'),headers=h),timeout=20) as res:return json.load(res)
+              assert read('steering.json')['sha']==m['steeringBlob'] and read('authority.json')['sha']==m['authorityBlob']
+              name='research/glm-training-'+rid+'.json';payload={'run':rid,'meta':m,'result':q}
+              body={'message':'[skip ci] private December intraday research','branch':ref,'content':base64.b64encode(json.dumps(payload,sort_keys=True,allow_nan=False).encode()).decode()}
+              for retry in range(4):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url(name),data=json.dumps(body).encode(),method='PUT',headers=h),timeout=25) as res:assert res.status==201
+                      break
+                  except urllib.error.HTTPError as ex:
+                      if ex.code not in (409,422,429,502,503,504) or retry==3:raise
+                      try:
+                          assert json.loads(base64.b64decode(read(name)['content']))==payload;break
+                      except urllib.error.HTTPError as miss:
+                          if miss.code!=404:raise
+                      time.sleep(2**retry)
+              assert json.loads(base64.b64decode(read(name)['content']))==payload
+              print('OMEGA_GLM_TRAINING_PRIVATE_RECEIPT_VERIFIED')
+          except Exception:raise SystemExit('OMEGA_GLM_TRAINING_PERSIST_BLOCKED') from None
+          PY
+      - name: Remove private files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/omega-glm-training"
+  audit:
+    needs: screen
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    environment: private-ledger-bridge
+    steps:
+      - name: Read immutable research receipt and pinned code
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,hashlib,json,os,pathlib,re,urllib.request,urllib.parse
+          try:
+              cfg=json.loads(os.environ['BRIDGE_CONFIG']);repo,ref,ledger=[cfg[k] for k in ('repo','ref','ledger')]
+              assert re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ref)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ledger) and not ledger.startswith('/') and '..' not in ledger.split('/') and ledger.endswith('/GVP_STATUS.json')
+              root=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/decentralized-omega-v1/instances/finance/'
+              rid=os.environ['GITHUB_RUN_ID'];assert re.fullmatch('[0-9]{1,20}',rid)
+              d=pathlib.Path(os.environ['RUNNER_TEMP'])/'omega-glm-training';d.mkdir(mode=0o700)
+              def get(p):
+                  url='https://api.github.com/repos/'+repo+'/contents/'+urllib.parse.quote(root+p,safe='/')+'?ref='+urllib.parse.quote(ref,safe='')
+                  with urllib.request.urlopen(urllib.request.Request(url,headers={'Authorization':'Bearer '+os.environ['BRIDGE_TOKEN'],'Accept':'application/vnd.github+json','User-Agent':'omega-fresh-audit'}),timeout=20) as res:x=json.load(res)
+                  b=base64.b64decode(x['content']);assert x['sha']==hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()
+                  return x['sha'],b
+              rb,r=get('research/glm-training-'+rid+'.json');q=json.loads(r);assert q['run']==rid
+              cb,c=get('glm_hypothesis_training_v1.py');assert cb==q['meta']['codeBlob']=='32350f7ddf6112823a0e6f90854677f03beee57f'
+              mb,m=get('research/glm-public-hypothesis-50078173335.json')
+              assert mb==q['meta']['modelBlob']=='0478b41a445a180a1972e9762159c9ac549baac6' and q['meta']['modelRun']=='50078173335'
+              (d/'model-receipt.json').write_bytes(m)
+              (d/'research.py').write_bytes(c);(d/'receipt.json').write_bytes(r);(d/'blob').write_text(rb)
+              print('OMEGA_GLM_TRAINING_AUDIT_INPUTS_VERIFIED')
+          except Exception:raise SystemExit('OMEGA_GLM_TRAINING_AUDIT_INPUT_BLOCKED') from None
+          PY
+      - name: Independent runner replay from public archives
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json,os,pathlib,subprocess
+          d=pathlib.Path(os.environ['RUNNER_TEMP'])/'omega-glm-training';q=json.loads((d/'receipt.json').read_text())
+          p=subprocess.run(['python3','-I',str(d/'research.py')],cwd=d,env={'PATH':os.environ['PATH'],'HOME':str(d)},capture_output=True,timeout=270)
+          if p.returncode:raise SystemExit('OMEGA_GLM_TRAINING_AUDIT_REPLAY_BLOCKED')
+          assert json.loads(p.stdout)==q['result']
+          (d/'audit.json').write_text(json.dumps(dict(schema='OMEGA_GLM_TRAINING_INTRADAY_AUDIT_V1',run=q['run'],receiptBlob=(d/'blob').read_text(),replayEqual=True,policies=q['result']['policies'],trainingPass=q['result']['trainingPass'],validationPass=q['result']['validationPass'],qualified=q['result']['qualified'],realEUR=0,certified=False,scope='TRAINING_ONLY'),sort_keys=True))
+          print('OMEGA_GLM_TRAINING_INDEPENDENT_REPLAY_PASS')
+          PY
+      - name: Record independent private audit
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,json,os,pathlib,urllib.request,urllib.parse,urllib.error,time
+          try:
+              cfg=json.loads(os.environ['BRIDGE_CONFIG']);repo,ref,ledger=[cfg[k] for k in ('repo','ref','ledger')]
+              d=pathlib.Path(os.environ['RUNNER_TEMP'])/'omega-glm-training';q=json.loads((d/'audit.json').read_text())
+              root=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/decentralized-omega-v1/instances/finance/research/'
+              h={'Authorization':'Bearer '+os.environ['BRIDGE_TOKEN'],'Accept':'application/vnd.github+json','User-Agent':'omega-fresh-audit'}
+              url='https://api.github.com/repos/'+repo+'/contents/'+urllib.parse.quote(root+'glm-training-50078173335-audit.json',safe='/')
+              body={'message':'[skip ci] independent private intraday replay receipt','branch':ref,'content':base64.b64encode(json.dumps(q,sort_keys=True).encode()).decode()}
+              def read():
+                  with urllib.request.urlopen(urllib.request.Request(url+'?ref='+urllib.parse.quote(ref,safe=''),headers=h),timeout=20) as res:return json.loads(base64.b64decode(json.load(res)['content']))
+              for retry in range(4):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url,data=json.dumps(body).encode(),method='PUT',headers=h),timeout=25) as res:assert res.status==201
+                      break
+                  except urllib.error.HTTPError as ex:
+                      if ex.code not in (409,422,429,502,503,504) or retry==3:raise
+                      try:assert read()==q;break
+                      except urllib.error.HTTPError as miss:
+                          if miss.code!=404:raise
+                      time.sleep(2**retry)
+              assert read()==q
+              print('OMEGA_GLM_TRAINING_AUDIT_VERIFIED')
+          except Exception:raise SystemExit('OMEGA_GLM_TRAINING_AUDIT_PERSIST_BLOCKED') from None
+          PY
+      - name: Remove private files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/omega-glm-training"
