@@ -1,0 +1,155 @@
+name: OMEGA GTA individual native transport readback
+on:
+  push:
+    branches: [public-feed-recursion-test]
+    paths: ['.github/workflows/cvp-omega-gta-install-readback.yml']
+permissions:
+  contents: read
+jobs:
+  qualify:
+    if: github.repository == 'dvd2pe/actions-probe' && github.ref == 'refs/heads/public-feed-recursion-test' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    concurrency:
+      group: cvp-omega-gta-install-readback
+      cancel-in-progress: false
+    environment: private-ledger-bridge
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Fetch and verify only GTA inputs
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,hashlib,json,os,pathlib,urllib.request,urllib.parse
+          phase="CONFIG"
+          try:
+              c=json.loads(os.environ["BRIDGE_CONFIG"])
+              repo,ref,ledger=[c[k] for k in ("repo","ref","ledger")]
+              assert (repo,ref,ledger)==("DavideIT/ai-operations-hub","lab/cvp-finance","cvp-finance/GVP_STATUS.json")
+              root=ledger.rsplit("/",1)[0]+"/evidence/compute-relay/decentralized-omega-v1/"
+              d=pathlib.Path(os.environ["RUNNER_TEMP"])/"cvp-omega-gta-install";d.mkdir(mode=0o700)
+              h={"Authorization":"Bearer "+os.environ["BRIDGE_TOKEN"],"Accept":"application/vnd.github+json","User-Agent":"cvp-private-qa"}
+              def read(path,ref):
+                  url="https://api.github.com/repos/"+repo+"/contents/"+urllib.parse.quote(root+path,safe="/")+"?ref="+urllib.parse.quote(ref,safe="")
+                  with urllib.request.urlopen(urllib.request.Request(url,headers=h),timeout=25) as f:q=json.load(f)
+                  raw=base64.b64decode(q["content"],validate=False)
+                  assert q["sha"]==hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest()
+                  return raw,q["sha"]
+              phase="PINNED_RUNTIME"
+              base="runtime-qualification/individual-solver-v1/"
+              pins={
+                  "individual_runtime.py":(base+"individual_runtime.py","4275a4215ce0818f6fe218679b5cc131b8f1325a"),
+                  "omega_problem_solver.py":(base+"omega_problem_solver.py","123b0fa4c2fe205ed92bde94924884ad695307e7"),
+                  "owner.json":("owner-compute-authorization-20261217-v2.json","1dbcd12a9dde0bd7e646da3759bb1a9f3c9853af"),
+                  "ledger.json":("instances/gta/ledger.json","a1287cfb90728f60ca8d84b61581a1611e038844"),
+                  "steering.json":("instances/gta/steering.json","9b0ce82271c976f05bc337b14aa146c01f18250e"),
+                  "state.json":("instances/gta/individual-solver-state-v1.json","e3f046601cf54789a99ee0f6d32cddf67ba4bca7")}
+              for dest,(src,expected) in pins.items():
+                  phase="PIN_"+dest.split(".")[0].upper()
+                  raw,actual=read(src,ref);assert actual==expected
+                  (d/dest).write_bytes(raw)
+              print("OMEGA_GTA_INPUT_PINS_PASS")
+          except Exception as e:
+              print("OMEGA_GTA_INPUT_BLOCKED",phase,type(e).__name__,flush=True)
+              raise SystemExit(1) from None
+          PY
+      - name: Recompute individual synthetic decisions in a separate process
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os,pathlib,subprocess
+          d=pathlib.Path(os.environ["RUNNER_TEMP"])/"cvp-omega-gta-install"
+          code='''import json,sys,pathlib
+          sys.path.insert(0,'.')
+          import individual_runtime as rt
+          import omega_problem_solver as qa
+          l,s,o=[pathlib.Path(x).read_bytes() for x in ('ledger.json','steering.json','owner.json')]
+          st=json.loads(pathlib.Path('state.json').read_bytes())
+          assert st['project']=='gta' and st['slot']==4
+          assert rt.next_request(st,l,s,o) is None
+          a=qa.audit(4,st['history'])
+          assert a['rounds']==2 and a['bestPassed']==4
+          assert st['livePrivateCalls']==0 and st['productiveCycles']==0
+          pathlib.Path('replay.json').write_text(json.dumps({'project':'gta','slot':4,'replayed':2,'bestPassed':4,'productiveCycles':0,'privateCalls':0,'certified':False}))
+          '''
+          import textwrap
+          code=code.replace('\n          ','\n')
+          p=subprocess.run(["python3","-I","-c",code],cwd=d,env={"PATH":os.environ["PATH"],"HOME":str(d)},capture_output=True,timeout=60)
+          if p.returncode:raise SystemExit("OMEGA_GTA_REPLAY_FAILED")
+          print("OMEGA_GTA_COLD_REPLAY_2_PASS")
+          PY
+      - name: Hydrate existing Modal function without executing it
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+          MODAL_OIDC_TRUST_ID: ${{ secrets.MODAL_OIDC_TRUST_ID }}
+          MODAL_OIDC_AUDIENCE: ${{ secrets.MODAL_OIDC_AUDIENCE }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os,pathlib,json,sys,tempfile,urllib.request,urllib.parse,subprocess
+          d=pathlib.Path(os.environ["RUNNER_TEMP"])/"cvp-omega-gta-install"
+          direct=bool(os.getenv("MODAL_TOKEN_ID") and os.getenv("MODAL_TOKEN_SECRET"))
+          oidc=bool(os.getenv("MODAL_OIDC_TRUST_ID") and os.getenv("MODAL_OIDC_AUDIENCE"))
+          r={"directBindingPresent":direct,"oidcTrustAndAudiencePresent":oidc,"authenticated":False,"deployedFunctionHydrated":False,"gpuStarted":False,"modelCalls":0,"method":"NO_AUTHORIZED_BINDING_PRESENT"}
+          token_path=None
+          try:
+              if direct or oidc:
+                  subprocess.run([sys.executable,"-m","pip","install","-q","modal==1.7.0"],check=True,capture_output=True,timeout=60)
+                  if direct:
+                      r["method"]="DIRECT_EXISTING_BINDING"
+                      os.environ.pop("MODAL_OIDC_TRUST_ID",None)
+                  else:
+                      r["method"]="NATIVE_OIDC_EXISTING_TRUST"
+                      os.environ.pop("MODAL_TOKEN_ID",None);os.environ.pop("MODAL_TOKEN_SECRET",None)
+                      url=os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]+"&audience="+urllib.parse.quote(os.environ["MODAL_OIDC_AUDIENCE"],safe="")
+                      headers={"Authorization":"Bearer "+os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]}
+                      with urllib.request.urlopen(urllib.request.Request(url,headers=headers),timeout=15) as f:jwt=json.load(f)["value"]
+                      fd,token_path=tempfile.mkstemp(dir=d)
+                      with os.fdopen(fd,"w") as f:f.write(jwt)
+                      os.environ["MODAL_OIDC_TOKEN_FILE"]=token_path
+                  import modal
+                  w=modal.Workspace.from_context();w.hydrate()
+                  assert (w.name() if callable(w.name) else w.name)=="davideit"
+                  r["authenticated"]=True
+                  f=modal.Function.from_name("omega-bounded-solver-inference-v1","decide",environment_name="main")
+                  f.hydrate();r["deployedFunctionHydrated"]=True
+          except Exception as e:r["errorClass"]=type(e).__name__
+          finally:
+              if token_path:pathlib.Path(token_path).unlink(missing_ok=True)
+          (d/"transport.json").write_text(json.dumps(r,sort_keys=True))
+          print("OMEGA_GTA_NATIVE_TRANSPORT",json.dumps(r,sort_keys=True))
+          PY
+      - name: Persist GTA only result through existing private bridge
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,json,os,pathlib,urllib.request,urllib.parse
+          try:
+              c=json.loads(os.environ["BRIDGE_CONFIG"]);repo,ref,ledger=[c[k] for k in ("repo","ref","ledger")]
+              assert (repo,ref,ledger)==("DavideIT/ai-operations-hub","lab/cvp-finance","cvp-finance/GVP_STATUS.json")
+              d=pathlib.Path(os.environ["RUNNER_TEMP"])/"cvp-omega-gta-install"
+              rid=os.environ["GITHUB_RUN_ID"];assert rid.isdecimal()
+              r={"schema":"OMEGA_GTA_INSTALL_READBACK_V1","project":"gta","run":rid,"commit":os.environ["GITHUB_SHA"],"replay":json.loads((d/"replay.json").read_text()),"transport":json.loads((d/"transport.json").read_text()),"productDispatch":False,"ownerTransfer":False,"productionCertified":False}
+              raw=json.dumps(r,sort_keys=True,allow_nan=False).encode()
+              path=ledger.rsplit("/",1)[0]+"/evidence/compute-relay/decentralized-omega-v1/instances/gta/installation-audit-"+rid+".json"
+              url="https://api.github.com/repos/"+repo+"/contents/"+urllib.parse.quote(path,safe="/")
+              h={"Authorization":"Bearer "+os.environ["BRIDGE_TOKEN"],"Accept":"application/vnd.github+json","User-Agent":"cvp-private-qa"}
+              body={"message":"[skip ci] GTA-only cold replay and Modal identity readback","branch":ref,"content":base64.b64encode(raw).decode()}
+              with urllib.request.urlopen(urllib.request.Request(url,data=json.dumps(body).encode(),headers=h,method="PUT"),timeout=25) as f:json.load(f)
+              with urllib.request.urlopen(urllib.request.Request(url+"?ref="+urllib.parse.quote(ref,safe=""),headers=h),timeout=25) as f:q=json.load(f)
+              assert base64.b64decode(q["content"])==raw
+              print("OMEGA_GTA_PRIVATE_RECEIPT_VERIFIED")
+          except Exception as e:raise SystemExit("OMEGA_GTA_PERSIST_BLOCKED_"+type(e).__name__) from None
+          PY
+      - name: Remove private transient inputs
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/cvp-omega-gta-install"
