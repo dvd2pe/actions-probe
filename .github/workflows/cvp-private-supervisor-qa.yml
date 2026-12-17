@@ -1,0 +1,90 @@
+name: CVP private supervisor CPU qualification relay
+on:
+  push:
+    branches: [public-feed-recursion-test]
+    paths: ['.github/workflows/cvp-private-supervisor-qa.yml']
+permissions:
+  contents: read
+concurrency:
+  group: cvp-private-supervisor-qa-relay
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository == 'dvd2pe/actions-probe' && github.ref == 'refs/heads/public-feed-recursion-test' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: private-ledger-bridge
+    steps:
+      - name: Fetch pinned authorized private QA inputs
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,hashlib,json,os,pathlib,re,urllib.request,urllib.parse
+          try:
+              token=os.environ['BRIDGE_TOKEN']; c=json.loads(os.environ['BRIDGE_CONFIG'])
+              repo,ref,ledger=[c[k] for k in ('repo','ref','ledger')]
+              assert re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ref)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ledger) and not ledger.startswith('/') and '..' not in ledger.split('/') and ledger.endswith('/GVP_STATUS.json')
+              def get(p):
+                  req=urllib.request.Request('https://api.github.com/repos/'+repo+p,headers={'Authorization':'Bearer '+token,'Accept':'application/vnd.github+json','User-Agent':'cvp-private-qa'})
+                  with urllib.request.urlopen(req,timeout=20) as res:return json.load(res)
+              assert get('').get('private') is True
+              root=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/supervisor-qa-df39bf6/'
+              hashes={'global_supervisor.py':'2d129a3a04542f18d4c1873d7b96f0cc89b73e32','portfolio_director.py':'333463419f012719c10ecb39ea713d1445592927','worker.py':'b14deba72b3933103ce3544295b9209d618bd556'}
+              d=pathlib.Path(os.environ['RUNNER_TEMP'])/'cvp-supervisor-qa';d.mkdir(mode=0o700)
+              for p,sha in hashes.items():
+                  x=get('/contents/'+urllib.parse.quote(root+p,safe='/')+'?ref='+urllib.parse.quote(ref,safe=''))
+                  raw=base64.b64decode(x['content'])
+                  assert len(raw)<1000000 and x['sha']==sha==hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
+                  (d/p).write_bytes(raw)
+              print('CVP_PRIVATE_QA_INPUTS_VERIFIED')
+          except Exception:raise SystemExit('CVP_PRIVATE_QA_INPUTS_BLOCKED') from None
+          PY
+      - name: Run supervisor and director tests without bridge credentials
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os,pathlib,subprocess,re,json
+          d=pathlib.Path(os.environ['RUNNER_TEMP'])/'cvp-supervisor-qa'
+          env={'PATH':os.environ['PATH'],'HOME':str(d),'PYTHONNOUSERSITE':'1'}
+          suites={}
+          for name,cmd in [('supervisor',['python3','-I','global_supervisor.py','--test']),('director',['python3','-I','portfolio_director.py']),('worker_syntax',['python3','-I','-m','py_compile','worker.py'])]:
+              r=subprocess.run(cmd,cwd=d,env=env,capture_output=True,text=True,timeout=90)
+              match=re.search(r'Ran (\d+) tests? in ',r.stderr)
+              suites[name]={'passed':r.returncode==0,'tests':int(match.group(1)) if match else None,'returncode':r.returncode}
+              (d/(name+'.log')).write_text(r.stdout+r.stderr)
+          json.dump({'schema':'CVP_PRIVATE_SUPERVISOR_CPU_QA_V1','suites':suites,'scope':'OFFLINE_UNIT_TESTS_AND_SYNTAX','realGlm':False,'productionDispatch':False,'productCertified':False},open(d/'result.json','w'),sort_keys=True)
+          print('CVP_PRIVATE_QA_EXECUTED')
+          PY
+      - name: Persist private receipt only
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,json,os,pathlib,urllib.request,urllib.parse
+          try:
+              c=json.loads(os.environ['BRIDGE_CONFIG']);repo,ref,ledger=[c[k] for k in ('repo','ref','ledger')]
+              d=pathlib.Path(os.environ['RUNNER_TEMP'])/'cvp-supervisor-qa'
+              q=json.loads((d/'result.json').read_text())
+              assert q['schema']=='CVP_PRIVATE_SUPERVISOR_CPU_QA_V1' and q['realGlm'] is False and q['productionDispatch'] is False
+              q.update(auditRun=os.environ['GITHUB_RUN_ID'],auditRepository=os.environ['GITHUB_REPOSITORY'],auditCommit=os.environ['GITHUB_SHA'],sourceRevision='df39bf694525d5b2abadf19f053be204e9c2f2ef',supervisorBlob='2d129a3a04542f18d4c1873d7b96f0cc89b73e32',directorBlob='333463419f012719c10ecb39ea713d1445592927',workerBlob='b14deba72b3933103ce3544295b9209d618bd556')
+              p=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/supervisor-qa-df39bf6/audit-'+q['auditRun']+'.json'
+              url='https://api.github.com/repos/'+repo+'/contents/'+urllib.parse.quote(p,safe='/')
+              headers={'Authorization':'Bearer '+os.environ['BRIDGE_TOKEN'],'Accept':'application/vnd.github+json','User-Agent':'cvp-private-qa'}
+              body={'message':'[skip ci] private supervisor QA receipt','branch':ref,'content':base64.b64encode(json.dumps(q,sort_keys=True,allow_nan=False).encode()).decode()}
+              with urllib.request.urlopen(urllib.request.Request(url,data=json.dumps(body).encode(),method='PUT',headers=headers),timeout=30) as res:assert res.status==201
+              with urllib.request.urlopen(urllib.request.Request(url+'?ref='+urllib.parse.quote(ref,safe=''),headers=headers),timeout=20) as res:assert json.loads(base64.b64decode(json.load(res)['content']))==q
+              print('CVP_PRIVATE_QA_RECEIPT_PERSISTED')
+              ok=all(s['passed'] for s in q['suites'].values())
+          except Exception:raise SystemExit('CVP_PRIVATE_QA_RECEIPT_BLOCKED') from None
+          if not ok:raise SystemExit('CVP_PRIVATE_QA_HAS_FAILURES')
+          PY
+      - name: Remove private temporary files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/cvp-supervisor-qa"
