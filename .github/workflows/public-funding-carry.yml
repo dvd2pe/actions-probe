@@ -63,13 +63,13 @@ jobs:
           def trade(a,b):
               sa,pa=spot[ts[a]][0],perp[ts[a]][0]
               basis=.5*(spot[ts[b]][0]/sa-perp[ts[b]][0]/pa)
-              lo=bisect.bisect_right(ft,ts[a]);hi=bisect.bisect_left(ft,ts[b])
+              lo=bisect.bisect_left(ft,ts[a]-60000);hi=bisect.bisect_right(ft,ts[b]+60000)
               carry=0.
               for f in ft[lo:hi]:
                   j=bisect.bisect_right(ts,f)-1
+                  # Boundary uncertainty: count possible payments, not possible receipts.
+                  if (abs(f-ts[a])<=60000 or abs(f-ts[b])<=60000) and fund[f][0]>0:continue
                   carry+=.5*perp[ts[j]][0]/pa*fund[f][0]
-              # Avoid funding events near entry/exit where settlement order is ambiguous.
-              if any(abs(f-ts[a])<=60000 for f in ft[max(0,lo-1):lo+1]) or any(abs(f-ts[b])<=60000 for f in ft[max(0,hi-1):hi+1]):return None
               return basis,carry
           features={}
           for i in range(24,n-2):
