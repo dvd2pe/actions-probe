@@ -27,6 +27,14 @@
       "training_qualified": 0,
       "validation_qualified": 0,
       "locked": 0
+    },
+    {
+      "family": "volatility_shock_recovery_v1",
+      "run": "49955239917",
+      "policies": 648,
+      "training_qualified": 0,
+      "validation_qualified": 0,
+      "locked": 0
     }
   ],
   "certified": 0,
