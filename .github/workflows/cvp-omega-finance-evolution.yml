@@ -319,7 +319,7 @@ jobs:
                   except (urllib.error.HTTPError,TimeoutError) as ex:
                       if isinstance(ex,urllib.error.HTTPError):
                           print('OMEGA_EVOLUTION_CAS_HTTP_'+str(ex.code))
-                          if ex.code not in (409,422,429,502,503,504):raise
+                          if ex.code not in (409,422,429,500,502,503,504):raise
                       if retry==4:raise
                       # Retry only after the next iteration rereads steering and the original CAS blob.
                       print('OMEGA_EVOLUTION_CAS_RETRY');time.sleep(min(4,2**retry))
