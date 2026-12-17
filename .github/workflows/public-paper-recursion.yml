@@ -60,10 +60,23 @@ jobs:
           def put(p,row,sha=None):
               body={'message':'Record bounded prospective paper evidence [skip ci]','branch':ref,'content':base64.b64encode((json.dumps(row,indent=2)+'\n').encode()).decode()}
               if sha:body['sha']=sha
-              api('/contents/'+urllib.parse.quote(p,safe='/'),'PUT',body)
-              actual,check=get(p)
-              if check!=row:raise ValueError('PRIVATE_REREAD_MISMATCH')
-              return actual
+              for retry in range(5):
+                  try:
+                      api('/contents/'+urllib.parse.quote(p,safe='/'),'PUT',body)
+                      actual,check=get(p)
+                      if check!=row:raise ValueError('PRIVATE_REREAD_MISMATCH')
+                      return actual
+                  except (urllib.error.HTTPError,TimeoutError) as e:
+                      if isinstance(e,urllib.error.HTTPError) and e.code not in (409,429,502,503,504):raise
+                      try:
+                          actual,check=get(p)
+                          if check==row:return actual
+                          if actual!=sha:raise ValueError('PRIVATE_RECEIPT_CONFLICT')
+                      except urllib.error.HTTPError as missing:
+                          if missing.code!=404 or sha is not None:raise
+                      if retry==4:raise
+                      time.sleep(min(4,2**retry))
+              raise RuntimeError('PERSISTENCE_RETRY_EXHAUSTED')
           def valid_state(s):
               return s.get('mode')=='PAPER_ONLY' and s.get('rules',{}).get('realEUR')==0 and len(s.get('gates',[]))==6
           def stopped(s):
@@ -258,7 +271,8 @@ jobs:
           row['challengerProtocol']={'id':'COST_DEPTH_V2_FIXED','syntheticChecksPassed':challenger_checks,'controlSlots':4,'challengerSlots':4,'gateFeeHypothetical':.0005,'extraBidMoveBuffer':.0005,'noPromotion':True}
           row['researchPlan']={'walletSlots':4,'challengerSlots':4,'walletLookbackHours':24,'winnerQualification':'Requires conservative flat-to-flat reconstruction, duration, funding completeness and out-of-sample replication; not certified.'}
           try: frozen_sha=put(p,row)
-          except Exception:fail('FREEZE_PERSISTENCE_FAILED')
+          except Exception as e:fail('FREEZE_PERSISTENCE_FAILED_'+err(e))
+          if any(x['ok'] and now()>=x['deadline'] for x in entries):fail('FREEZE_TOO_LATE_FOR_SETTLEMENT')
           print('COHORT_FROZEN_PRIVATE')
           def attention_snapshot():
               # Observe only after freezing this cohort; never use in its predictions.
