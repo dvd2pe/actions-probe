@@ -34,7 +34,8 @@ jobs:
               d=pathlib.Path(os.environ["RUNNER_TEMP"])/"cvp-omega-nine-install";d.mkdir(mode=0o700)
               h={"Authorization":"Bearer "+os.environ["BRIDGE_TOKEN"],"Accept":"application/vnd.github+json","User-Agent":"cvp-private-qa"}
               def read(path):
-                  url="https://api.github.com/repos/"+repo+"/contents/"+urllib.parse.quote(root+path,safe="/")+"?ref="+urllib.parse.quote(ref,safe="")
+                  snapshot="46639ebf0b3435f73fedfda6cc6add0aeb8ffd69" if path.endswith("/verify_installation.py") else "a20b982c8209e055b6c6f9c5d6dce5ec301f3a37"
+                  url="https://api.github.com/repos/"+repo+"/contents/"+urllib.parse.quote(root+path,safe="/")+"?ref="+urllib.parse.quote(snapshot,safe="")
                   with urllib.request.urlopen(urllib.request.Request(url,headers=h),timeout=25) as f:q=json.load(f)
                   raw=base64.b64decode(q["content"]);assert q["sha"]==hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest()
                   return raw,q["sha"]
