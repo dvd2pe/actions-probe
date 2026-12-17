@@ -66,7 +66,7 @@ jobs:
                   return x['sha'],r
               def load(p,optional=False):
                   sha,r=raw(p,optional);return sha,json.loads(r) if r is not None else None
-              for path,name,expected in [(omega+'decentralized_supervisor.py','decentralized_supervisor.py','a793b8a943e2439561572f6cc09f9141662caaa9'),(inst+'finance_reconciler.py','finance_reconciler.py','adc0dc60ec3376ce0b28c7b79d6a1c42c3ccd016')]:
+              for path,name,expected in [(omega+'decentralized_supervisor.py','decentralized_supervisor.py','a793b8a943e2439561572f6cc09f9141662caaa9'),(inst+'finance_reconciler_v2.py','finance_reconciler.py','9ecf4765ccb20af066361715f983a00522faabd3')]:
                   sha,r=raw(path);assert sha==expected;(d/name).write_bytes(r)
               sh,shadow=load(inst+'ledger.json');st,steering=load(inst+'steering.json');old,prior=load(inst+'operational-ledger.json',True)
               mb,market=load(ledger);rb,research=load(relay+'renewal-state.json');pb,proof=load(relay+'one-shot-ten-batch-proof.json')
@@ -96,7 +96,18 @@ jobs:
                       assert run['conclusion']=='success'
                       jobs=api(pub,'/actions/runs/'+rid+'/jobs',gh)['jobs']
                       assert any(j['name']=='research' and j['conclusion']=='success' for j in jobs)
-                      tail.append(dict(hop=hop,run=rid,parent=q['parent'],blob=sha,realEUR=0,status='SETTLED',workflowSuccess=True,scope='EXISTING_OWNER_PAPER_NOT_ECONOMIC_CERTIFICATION'))
+                      item=dict(hop=hop,run=rid,parent=q['parent'],blob=sha,realEUR=0,status='SETTLED',workflowSuccess=True,scope='EXISTING_OWNER_PAPER_NOT_ECONOMIC_CERTIFICATION')
+                      f=q.get('omegaAuthority')
+                      if f is not None:
+                          assert f['schema']=='CVP_OMEGA_FINANCE_EXECUTOR_RECEIPT_V1' and f['project']=='finance' and f['epoch']==1
+                          assert f['authorityBlob']=='47262973ec9227e0e1c8d3e698c01cfb526fc9e0' and f['scope']=='DELEGATED_PAPER_ONLY' and f['realEUR']==0 and f['certified'] is False
+                          assert api(pub,'/contents/.github/workflows/public-paper-recursion.yml?ref='+run['head_sha'],gh)['sha']=='17b4e235b3ff84104a1070a34a74c873edadb239'
+                          assert re.fullmatch('[a-f0-9]{40}',f['steeringBlob'])
+                          sb=api(repo,'/git/blobs/'+f['steeringBlob'],token);sr=base64.b64decode(sb['content'])
+                          assert hashlib.sha1(b'blob '+str(len(sr)).encode()+b'\0'+sr).hexdigest()==f['steeringBlob']
+                          sc=json.loads(sr);assert sc['schema']=='CVP_PROJECT_STEERING_V1' and sc['project']=='finance' and sc['paused'] is False and sc['revision']==f['steeringRevision']
+                          item['authorityReceipt']=f
+                      tail.append(item)
                   rid=q['parent'];hop-=1
               assert rid==target
               tail.reverse();chain+=tail
