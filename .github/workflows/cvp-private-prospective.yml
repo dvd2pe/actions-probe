@@ -1,0 +1,320 @@
+name: CVP public prospective paper qualification
+on:
+  push:
+    branches: [public-feed-recursion-test]
+    paths: ['.github/workflows/cvp-private-prospective.yml']
+  schedule:
+    - cron: '7,14 */4 * * *'
+  workflow_run:
+    workflows: ['CVP renewable private finance CPU']
+    types: [completed]
+    branches: [public-feed-recursion-test]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: cvp-private-prospective
+  cancel-in-progress: false
+jobs:
+  clock:
+    if: github.repository == 'dvd2pe/actions-probe' && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Wake authorized prospective observer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run cvp-private-prospective.yml --repo "$GITHUB_REPOSITORY" --ref public-feed-recursion-test
+  observe:
+    if: github.repository == 'dvd2pe/actions-probe' && github.ref == 'refs/heads/public-feed-recursion-test' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    environment: private-ledger-bridge
+    outputs:
+      observation: ${{ steps.execute.outputs.observation }}
+    env:
+      CVP_STAGE: observe
+      CVP_RUN: ${{ github.run_id }}
+    steps:
+      - name: Load authorized private prospective inputs
+        id: load
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,hashlib,json,os,pathlib,re,urllib.request,urllib.parse,urllib.error
+          try:
+              token=os.environ['BRIDGE_TOKEN'];cfg=json.loads(os.environ['BRIDGE_CONFIG'])
+              repo,ref,ledger=[cfg[k] for k in ('repo','ref','ledger')]
+              assert re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ref)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ledger) and not ledger.startswith('/') and '..' not in ledger.split('/') and ledger.endswith('/GVP_STATUS.json')
+              def get(p):
+                  req=urllib.request.Request('https://api.github.com/repos/'+repo+p,headers={'Authorization':'Bearer '+token,'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28','User-Agent':'cvp-private-prospective'})
+                  with urllib.request.urlopen(req,timeout=20) as res:return json.load(res)
+              assert get('').get('private') is True
+              root=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/frontier-50016579723/'
+              d=pathlib.Path(os.environ['RUNNER_TEMP'])/'cvp-prospective';d.mkdir(mode=0o700)
+              def fetch(p,dest=None,optional=False):
+                  try:x=get('/contents/'+urllib.parse.quote(root+p,safe='/')+'?ref='+urllib.parse.quote(ref,safe='/'))
+                  except urllib.error.HTTPError as ex:
+                      if optional and ex.code==404:return None
+                      raise
+                  raw=base64.b64decode(x['content'])
+                  assert len(raw)<2000000 and x['sha']==hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
+                  if dest:(d/dest).write_bytes(raw)
+                  return x['sha']
+              hashes={'composition.py':('finance_epoch.py','bbb1b1159792b147c8bf080fcac68f6d6e3d2175'),'finance_goal_handoff.py':('finance_goal_handoff.py','a341c409a322a569d788166648cdce251d3aab2f'),'finance_prospective.py':('finance_prospective.py','5e3aec99636c81380531c65f416fe287739ee67c'),'finance_prospective_audit.py':('finance_prospective_audit.py','d422df040c05a1d1f4afbff03053ec2867b4e754'),'external_prospective.py':('external_prospective.py','897c5b7bf8d45f97b01b529bf3f8e89e2073eae3')}
+              for p,(name,sha) in hashes.items():assert fetch(p,name)==sha
+              state_blob=fetch('renewal-state.json','renewal-state.json');control_blob=fetch('control.json','control.json')
+              s=json.loads((d/'renewal-state.json').read_text());c=json.loads((d/'control.json').read_text())
+              assert s['realEUR']==0 and s['certified'] is False and c['paperOnly'] is True
+              active=s['status']=='CANDIDATE_REQUIRES_PROSPECTIVE' and c['paused'] is False
+              with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('active='+str(active).lower()+'\n')
+              if active:
+                  rid=s['parent'];assert re.fullmatch('[0-9]{1,20}',rid)
+                  batch=fetch('batch-'+rid+'.json','candidate.json');ab=fetch('audit-'+rid+'.json','candidate-audit.json')
+                  protocol=fetch('prospective-'+rid+'/protocol.json','protocol.json',True)
+                  pointer=fetch('prospective-'+rid+'/latest.json','pointer.json',True)
+                  prev=None
+                  if pointer:
+                      v=json.loads((d/'pointer.json').read_text());old=v['run'];assert re.fullmatch('[0-9]{1,20}',old)
+                      prev=fetch('prospective-'+rid+'/observation-'+old+'.json','previous.json')
+                      assert prev==v['observationBlob']
+                      assert fetch('prospective-'+rid+'/audit-'+old+'.json')==v['auditBlob']
+                  if os.environ['CVP_STAGE']=='audit':
+                      assert protocol
+                      fetch('prospective-'+rid+'/observation-'+os.environ['CVP_RUN']+'.json','observation.json')
+                  (d/'meta.json').write_text(json.dumps(dict(batchBlob=batch,auditBlob=ab,previousBlob=prev,pointerBlob=pointer,protocolBlob=protocol,stateBlob=state_blob,controlBlob=control_blob,candidateRun=rid)))
+              print('CVP_PROSPECTIVE_INPUTS_VERIFIED')
+          except Exception:raise SystemExit('CVP_PROSPECTIVE_INPUTS_BLOCKED') from None
+          PY
+      - name: Test protocol and execute isolated prospective stage
+        id: execute
+        env:
+          ACTIVE: ${{ steps.load.outputs.active }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os,pathlib,subprocess
+          d=pathlib.Path(os.environ['RUNNER_TEMP'])/'cvp-prospective'
+          env={'PATH':os.environ['PATH'],'HOME':str(d),'PYTHONNOUSERSITE':'1','CVP_RUN':os.environ['CVP_RUN']}
+          prefix="import sys,runpy;sys.path.insert(0,'.');sys.argv=['external_prospective.py',sys.argv[1]];runpy.run_path('external_prospective.py',run_name='__main__')"
+          p=subprocess.run(['python3','-I','-c',prefix,'--test'],cwd=d,env=env,capture_output=True,timeout=60)
+          if p.returncode:raise SystemExit('CVP_PROSPECTIVE_CONTRACT_TESTS_FAILED')
+          print('CVP_PROSPECTIVE_CONTRACT_TESTS_PASS')
+          active=os.environ['ACTIVE']=='true'
+          if active:
+              p=subprocess.run(['python3','-I','-c',prefix,os.environ['CVP_STAGE']],cwd=d,env=env,capture_output=True,timeout=150)
+              if p.returncode:raise SystemExit('CVP_PROSPECTIVE_STAGE_FAILED')
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('observation='+str((d/'observation.json').exists()).lower()+'\n')
+          print('CVP_PROSPECTIVE_STAGE_PASS' if active else 'CVP_PROSPECTIVE_WAIT_CANDIDATE')
+          PY
+      - name: Persist private prospective evidence only
+        if: steps.load.outputs.active == 'true'
+        id: persist
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,hashlib,json,os,pathlib,urllib.request,urllib.parse,urllib.error
+          try:
+              cfg=json.loads(os.environ['BRIDGE_CONFIG']);repo,ref,ledger=[cfg[k] for k in ('repo','ref','ledger')]
+              d=pathlib.Path(os.environ['RUNNER_TEMP'])/'cvp-prospective';m=json.loads((d/'meta.json').read_text())
+              root=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/frontier-50016579723/'
+              h={'Authorization':'Bearer '+os.environ['BRIDGE_TOKEN'],'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28','User-Agent':'cvp-private-prospective'}
+              def url(p):return 'https://api.github.com/repos/'+repo+'/contents/'+urllib.parse.quote(root+p,safe='/')
+              def get(p,optional=False):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url(p)+'?ref='+urllib.parse.quote(ref,safe='/'),headers=h),timeout=20) as res:return json.load(res)
+                  except urllib.error.HTTPError as ex:
+                      if optional and ex.code==404:return None
+                      raise
+              def put(p,q,sha=None):
+                  body={'message':'[skip ci] private prospective paper evidence','branch':ref,'content':base64.b64encode(json.dumps(q,sort_keys=True,allow_nan=False).encode()).decode()}
+                  if sha:body['sha']=sha
+                  with urllib.request.urlopen(urllib.request.Request(url(p),data=json.dumps(body).encode(),method='PUT',headers=h),timeout=30) as res:assert res.status in (200,201)
+                  x=get(p);assert json.loads(base64.b64decode(x['content']))==q
+                  return x['sha']
+              assert get('renewal-state.json')['sha']==m['stateBlob'] and get('control.json')['sha']==m['controlBlob']
+              assert get('batch-'+m['candidateRun']+'.json')['sha']==m['batchBlob'] and get('audit-'+m['candidateRun']+'.json')['sha']==m['auditBlob']
+              p=json.loads((d/'protocol.json').read_text());assert p['realEUR']==0 and p['certified'] is False
+              folder='prospective-'+m['candidateRun']+'/'
+              latest=get(folder+'latest.json',True);assert (latest['sha'] if latest else None)==m['pointerBlob']
+              proto=get(folder+'protocol.json',True)
+              if proto:assert proto['sha']==m['protocolBlob'] and json.loads(base64.b64decode(proto['content']))==p
+              else:
+                  assert os.environ['CVP_STAGE']=='observe' and m['protocolBlob'] is None
+                  put(folder+'protocol.json',p);print('CVP_PROSPECTIVE_PROTOCOL_FROZEN')
+              rid=os.environ['CVP_RUN']
+              if (d/'observation.json').exists():
+                  current=json.loads((d/'observation.json').read_text());assert current['protocolDigest']==p['protocolDigest']
+                  assert current['state']['certified'] is False and current['state']['realEUR']==0
+                  name=folder+'observation-'+rid+'.json'
+                  if os.environ['CVP_STAGE']=='observe':
+                      put(name,current);print('CVP_PROSPECTIVE_SNAPSHOT_PERSISTED')
+                  else:
+                      raw=get(name);assert json.loads(base64.b64decode(raw['content']))==current
+                      q=json.loads((d/'diagnostics.json').read_text());assert q['realEUR']==0 and q['certified'] is False and q['protocolDigest']==p['protocolDigest']
+                      q.update(auditRun=rid,observationBlob=raw['sha'])
+                      ab=put(folder+'audit-'+rid+'.json',q)
+                      assert get('control.json')['sha']==m['controlBlob']
+                      put(folder+'latest.json',dict(run=rid,observationBlob=raw['sha'],auditBlob=ab,certified=False,realEUR=0),m['pointerBlob'])
+                      print('CVP_PROSPECTIVE_INDEPENDENT_AUDIT_PERSISTED')
+          except Exception:raise SystemExit('CVP_PROSPECTIVE_PERSIST_BLOCKED') from None
+          PY
+      - name: Remove private temporary files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/cvp-prospective"
+  audit:
+    needs: observe
+    if: needs.observe.outputs.observation == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    environment: private-ledger-bridge
+    env:
+      CVP_STAGE: audit
+      CVP_RUN: ${{ github.run_id }}
+    steps:
+      - name: Load authorized private prospective inputs
+        id: load
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,hashlib,json,os,pathlib,re,urllib.request,urllib.parse,urllib.error
+          try:
+              token=os.environ['BRIDGE_TOKEN'];cfg=json.loads(os.environ['BRIDGE_CONFIG'])
+              repo,ref,ledger=[cfg[k] for k in ('repo','ref','ledger')]
+              assert re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ref)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ledger) and not ledger.startswith('/') and '..' not in ledger.split('/') and ledger.endswith('/GVP_STATUS.json')
+              def get(p):
+                  req=urllib.request.Request('https://api.github.com/repos/'+repo+p,headers={'Authorization':'Bearer '+token,'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28','User-Agent':'cvp-private-prospective'})
+                  with urllib.request.urlopen(req,timeout=20) as res:return json.load(res)
+              assert get('').get('private') is True
+              root=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/frontier-50016579723/'
+              d=pathlib.Path(os.environ['RUNNER_TEMP'])/'cvp-prospective';d.mkdir(mode=0o700)
+              def fetch(p,dest=None,optional=False):
+                  try:x=get('/contents/'+urllib.parse.quote(root+p,safe='/')+'?ref='+urllib.parse.quote(ref,safe='/'))
+                  except urllib.error.HTTPError as ex:
+                      if optional and ex.code==404:return None
+                      raise
+                  raw=base64.b64decode(x['content'])
+                  assert len(raw)<2000000 and x['sha']==hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
+                  if dest:(d/dest).write_bytes(raw)
+                  return x['sha']
+              hashes={'composition.py':('finance_epoch.py','bbb1b1159792b147c8bf080fcac68f6d6e3d2175'),'finance_goal_handoff.py':('finance_goal_handoff.py','a341c409a322a569d788166648cdce251d3aab2f'),'finance_prospective.py':('finance_prospective.py','5e3aec99636c81380531c65f416fe287739ee67c'),'finance_prospective_audit.py':('finance_prospective_audit.py','d422df040c05a1d1f4afbff03053ec2867b4e754'),'external_prospective.py':('external_prospective.py','897c5b7bf8d45f97b01b529bf3f8e89e2073eae3')}
+              for p,(name,sha) in hashes.items():assert fetch(p,name)==sha
+              state_blob=fetch('renewal-state.json','renewal-state.json');control_blob=fetch('control.json','control.json')
+              s=json.loads((d/'renewal-state.json').read_text());c=json.loads((d/'control.json').read_text())
+              assert s['realEUR']==0 and s['certified'] is False and c['paperOnly'] is True
+              active=s['status']=='CANDIDATE_REQUIRES_PROSPECTIVE' and c['paused'] is False
+              with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('active='+str(active).lower()+'\n')
+              if active:
+                  rid=s['parent'];assert re.fullmatch('[0-9]{1,20}',rid)
+                  batch=fetch('batch-'+rid+'.json','candidate.json');ab=fetch('audit-'+rid+'.json','candidate-audit.json')
+                  protocol=fetch('prospective-'+rid+'/protocol.json','protocol.json',True)
+                  pointer=fetch('prospective-'+rid+'/latest.json','pointer.json',True)
+                  prev=None
+                  if pointer:
+                      v=json.loads((d/'pointer.json').read_text());old=v['run'];assert re.fullmatch('[0-9]{1,20}',old)
+                      prev=fetch('prospective-'+rid+'/observation-'+old+'.json','previous.json')
+                      assert prev==v['observationBlob']
+                      assert fetch('prospective-'+rid+'/audit-'+old+'.json')==v['auditBlob']
+                  if os.environ['CVP_STAGE']=='audit':
+                      assert protocol
+                      fetch('prospective-'+rid+'/observation-'+os.environ['CVP_RUN']+'.json','observation.json')
+                  (d/'meta.json').write_text(json.dumps(dict(batchBlob=batch,auditBlob=ab,previousBlob=prev,pointerBlob=pointer,protocolBlob=protocol,stateBlob=state_blob,controlBlob=control_blob,candidateRun=rid)))
+              print('CVP_PROSPECTIVE_INPUTS_VERIFIED')
+          except Exception:raise SystemExit('CVP_PROSPECTIVE_INPUTS_BLOCKED') from None
+          PY
+      - name: Test protocol and execute isolated prospective stage
+        id: execute
+        env:
+          ACTIVE: ${{ steps.load.outputs.active }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os,pathlib,subprocess
+          d=pathlib.Path(os.environ['RUNNER_TEMP'])/'cvp-prospective'
+          env={'PATH':os.environ['PATH'],'HOME':str(d),'PYTHONNOUSERSITE':'1','CVP_RUN':os.environ['CVP_RUN']}
+          prefix="import sys,runpy;sys.path.insert(0,'.');sys.argv=['external_prospective.py',sys.argv[1]];runpy.run_path('external_prospective.py',run_name='__main__')"
+          p=subprocess.run(['python3','-I','-c',prefix,'--test'],cwd=d,env=env,capture_output=True,timeout=60)
+          if p.returncode:raise SystemExit('CVP_PROSPECTIVE_CONTRACT_TESTS_FAILED')
+          print('CVP_PROSPECTIVE_CONTRACT_TESTS_PASS')
+          active=os.environ['ACTIVE']=='true'
+          if active:
+              p=subprocess.run(['python3','-I','-c',prefix,os.environ['CVP_STAGE']],cwd=d,env=env,capture_output=True,timeout=150)
+              if p.returncode:raise SystemExit('CVP_PROSPECTIVE_STAGE_FAILED')
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('observation='+str((d/'observation.json').exists()).lower()+'\n')
+          print('CVP_PROSPECTIVE_STAGE_PASS' if active else 'CVP_PROSPECTIVE_WAIT_CANDIDATE')
+          PY
+      - name: Persist private prospective evidence only
+        if: steps.load.outputs.active == 'true'
+        id: persist
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,hashlib,json,os,pathlib,urllib.request,urllib.parse,urllib.error
+          try:
+              cfg=json.loads(os.environ['BRIDGE_CONFIG']);repo,ref,ledger=[cfg[k] for k in ('repo','ref','ledger')]
+              d=pathlib.Path(os.environ['RUNNER_TEMP'])/'cvp-prospective';m=json.loads((d/'meta.json').read_text())
+              root=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/frontier-50016579723/'
+              h={'Authorization':'Bearer '+os.environ['BRIDGE_TOKEN'],'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28','User-Agent':'cvp-private-prospective'}
+              def url(p):return 'https://api.github.com/repos/'+repo+'/contents/'+urllib.parse.quote(root+p,safe='/')
+              def get(p,optional=False):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url(p)+'?ref='+urllib.parse.quote(ref,safe='/'),headers=h),timeout=20) as res:return json.load(res)
+                  except urllib.error.HTTPError as ex:
+                      if optional and ex.code==404:return None
+                      raise
+              def put(p,q,sha=None):
+                  body={'message':'[skip ci] private prospective paper evidence','branch':ref,'content':base64.b64encode(json.dumps(q,sort_keys=True,allow_nan=False).encode()).decode()}
+                  if sha:body['sha']=sha
+                  with urllib.request.urlopen(urllib.request.Request(url(p),data=json.dumps(body).encode(),method='PUT',headers=h),timeout=30) as res:assert res.status in (200,201)
+                  x=get(p);assert json.loads(base64.b64decode(x['content']))==q
+                  return x['sha']
+              assert get('renewal-state.json')['sha']==m['stateBlob'] and get('control.json')['sha']==m['controlBlob']
+              assert get('batch-'+m['candidateRun']+'.json')['sha']==m['batchBlob'] and get('audit-'+m['candidateRun']+'.json')['sha']==m['auditBlob']
+              p=json.loads((d/'protocol.json').read_text());assert p['realEUR']==0 and p['certified'] is False
+              folder='prospective-'+m['candidateRun']+'/'
+              latest=get(folder+'latest.json',True);assert (latest['sha'] if latest else None)==m['pointerBlob']
+              proto=get(folder+'protocol.json',True)
+              if proto:assert proto['sha']==m['protocolBlob'] and json.loads(base64.b64decode(proto['content']))==p
+              else:
+                  assert os.environ['CVP_STAGE']=='observe' and m['protocolBlob'] is None
+                  put(folder+'protocol.json',p);print('CVP_PROSPECTIVE_PROTOCOL_FROZEN')
+              rid=os.environ['CVP_RUN']
+              if (d/'observation.json').exists():
+                  current=json.loads((d/'observation.json').read_text());assert current['protocolDigest']==p['protocolDigest']
+                  assert current['state']['certified'] is False and current['state']['realEUR']==0
+                  name=folder+'observation-'+rid+'.json'
+                  if os.environ['CVP_STAGE']=='observe':
+                      put(name,current);print('CVP_PROSPECTIVE_SNAPSHOT_PERSISTED')
+                  else:
+                      raw=get(name);assert json.loads(base64.b64decode(raw['content']))==current
+                      q=json.loads((d/'diagnostics.json').read_text());assert q['realEUR']==0 and q['certified'] is False and q['protocolDigest']==p['protocolDigest']
+                      q.update(auditRun=rid,observationBlob=raw['sha'])
+                      ab=put(folder+'audit-'+rid+'.json',q)
+                      assert get('control.json')['sha']==m['controlBlob']
+                      put(folder+'latest.json',dict(run=rid,observationBlob=raw['sha'],auditBlob=ab,certified=False,realEUR=0),m['pointerBlob'])
+                      print('CVP_PROSPECTIVE_INDEPENDENT_AUDIT_PERSISTED')
+          except Exception:raise SystemExit('CVP_PROSPECTIVE_PERSIST_BLOCKED') from None
+          PY
+      - name: Remove private temporary files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/cvp-prospective"
