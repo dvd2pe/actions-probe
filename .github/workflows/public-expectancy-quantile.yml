@@ -1,0 +1,144 @@
+name: CVP public expectancy and quantile laboratory
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-expectancy-quantile.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        symbol: [BTCUSDT, ETHUSDT]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SYMBOL: ${{ matrix.symbol }}
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned binary ML engine
+        run: |
+          python -m pip install --only-binary=:all: numpy==2.2.6 scikit-learn==1.6.1 lightgbm==4.6.0
+      - name: Train causal intermarket models and freeze validation-selected policies
+        run: |
+          python - <<'PY'
+          import calendar,csv,datetime,hashlib,io,json,os,time,urllib.request,zipfile
+          import numpy as np
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.pipeline import make_pipeline
+          from lightgbm import LGBMRegressor
+          S=os.environ['SYMBOL']; OTHER='ETHUSDT' if S=='BTCUSDT' else 'BTCUSDT'
+          def log(k,v):print(k,json.dumps(v,allow_nan=False),flush=True)
+          def fetch(url):
+              with urllib.request.urlopen(url,timeout=45) as r:return r.read(64*1024*1024+1)
+          today=datetime.datetime.now(datetime.timezone.utc)
+          def history(symbol):
+              rows=[]
+              for k in range(12,0,-1):
+                  y,m=divmod(today.year*12+today.month-1-k,12);m+=1
+                  fn=f'{symbol}-1m-{y:04d}-{m:02d}.zip'
+                  url=f'https://data.binance.vision/data/spot/monthly/klines/{symbol}/1m/{fn}'
+                  raw=fetch(url);assert len(raw)<=64*1024*1024
+                  assert hashlib.sha256(raw).hexdigest()==fetch(url+'.CHECKSUM').decode().split()[0].lower()
+                  month=[]
+                  with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                      assert len(z.namelist())==1
+                      with z.open(z.namelist()[0]) as f:
+                          for x in csv.reader(io.TextIOWrapper(f)):
+                              if not x or not x[0].isdigit():continue
+                              t=int(x[0]);t=t//1000 if t>10**14 else t
+                              month.append((t,*map(float,x[1:6])))
+                  assert len(month)==calendar.monthrange(y,m)[1]*1440
+                  rows.extend(month)
+              a=np.asarray(rows,dtype=np.float64)
+              assert np.all(np.diff(a[:,0])==60000)
+              assert np.all(a[:,3]>0) and np.all(a[:,3]<=np.minimum(a[:,1],a[:,4])) and np.all(a[:,2]>=np.maximum(a[:,1],a[:,4]))
+              return a
+          a=history(S);b=history(OTHER);assert np.array_equal(a[:,0],b[:,0])
+          n=len(a);ts=a[:,0].astype(np.int64);op=a[:,1];c=a[:,4];oc=b[:,4]
+          log('ML_HISTORY',dict(symbol=S,reference=OTHER,aligned_rows=n,days=n/1440))
+          def lagret(x,k):
+              out=np.zeros(n);out[k:]=np.log(x[k:]/x[:-k]);return out
+          def avg(x,k):
+              z=np.concatenate(([0.],np.cumsum(x)));out=np.zeros(n);out[k:]=(z[k:n]-z[:n-k])/k;return out
+          feats=[]
+          for x in (a,b):
+              cl=x[:,4];v=x[:,5];r=lagret(cl,1)
+              for k in (1,5,15,30,60,240):feats.append(lagret(cl,k))
+              for k in (15,60,240):
+                  feats.extend([np.sqrt(np.maximum(0,avg(r*r,k))),np.log1p(v/np.maximum(avg(v,k),1e-12)),(x[:,2]-x[:,3])/cl])
+          for k in (5,15,60,240):feats.append(lagret(c,k)-lagret(oc,k))
+          hour=(ts//60000)%1440;feats.extend([np.sin(hour*2*np.pi/1440),np.cos(hour*2*np.pi/1440)])
+          X=np.column_stack(feats).astype(np.float32);assert np.isfinite(X).all()
+          t=int(.45*n);u=int(.60*n);stress=.0039;base=.0024
+          def ledger(ix,prob,threshold,h):
+              out=[];last=-1
+              for i,p in zip(ix,prob):
+                  if p<threshold or i+2<=last:continue
+                  j=i+2+h;out.append((int(ts[i+2]),int(ts[j]),float(op[j]/op[i+2]-1)));last=j
+              return out
+          def metric(rs,cost):
+              x=np.array([r[2]-cost for r in rs]);n=len(x)
+              if not n:return dict(n=0,win=None,net_pct=0.,pf=None,dd_pct=0.)
+              eq=np.cumprod(1+x);peak=np.maximum.accumulate(np.r_[1.,eq])[1:]
+              g=float(x[x>0].sum());l=float(-x[x<0].sum())
+              return dict(n=n,win=float(np.mean(x>0)),net_pct=float((eq[-1]-1)*100),pf=g/l if l else None,dd_pct=float(np.max(1-eq/peak)*100))
+          def good(m,minn):
+              return m['n']>=minn and m['win']>=.75 and m['net_pct']>0 and (m['pf'] is None or m['pf']>=1.2) and m['dd_pct']<=10
+          def rolling(rs,start,end):
+              res={}
+              for d,minn in [(1,3),(7,20),(30,100),(90,300),(180,600),(365,1000)]:
+                  span=d*86400000;total=covered=passed=0;worst=None
+                  for stop in range(start+span,end+1,86400000):
+                      m=metric([r for r in rs if r[0]>=stop-span and r[1]<=stop],base);total+=1
+                      if m['n']<minn:continue
+                      covered+=1;passed+=good(m,minn);worst=m['win'] if worst is None else min(worst,m['win'])
+                  res[str(d)]=dict(total=total,covered=covered,passed=passed,worst_win=worst,status='INSUFFICIENT_HISTORY' if not total else 'PASS' if passed==total else 'NOT_CERTIFIED')
+              return res
+          tested=0;fitted=0;qualified=0;results=[]
+          for h in (1,5,15,30,60,240):
+              train=np.arange(240,t-h-2,max(1,h+2));val=np.arange(t,u-h-2);test=np.arange(u,n-h-2)
+              # Predict net return magnitude and conditional lower quartile, rather
+              # than maximizing classification accuracy on a rare positive label.
+              y=op[train+2+h]/op[train+2]-1
+              common=dict(n_estimators=100,num_leaves=7,max_depth=3,min_child_samples=80,learning_rate=.05,verbosity=-1,n_jobs=2,random_state=42)
+              mean=LGBMRegressor(objective='regression',**common)
+              quant=LGBMRegressor(objective='quantile',alpha=.25,**common)
+              mean.fit(X[train],y);quant.fit(X[train],y);fitted+=2
+              mu=mean.predict(X[val]);q=quant.predict(X[val]);actual=op[val+2+h]/op[val+2]-1
+              log('EXPECTANCY_MODEL',dict(symbol=S,hold=h,train_n=len(train),val_n=len(val),mean_mae=float(np.mean(np.abs(mu-actual))),baseline_mae=float(np.mean(np.abs(y.mean()-actual))),lower_quartile_coverage=float(np.mean(actual<=q))))
+              # Frozen threshold grid: trade only when predicted mean and downside
+              # quantile satisfy specified margins; report gate attrition separately.
+              funnel=dict(sample=0,win=0,net=0,pf=0,dd=0);best=None;candidates=[]
+              for margin in (0.,.0005,.001,.002):
+                  for floor in (-.004,-.002,0.,.001):
+                      tested+=1
+                      mask=(mu>=stress+margin)&(q>=floor)
+                      rr=ledger(val,mask.astype(float),.5,h);m=metric(rr,stress)
+                      if m['n']<30:continue
+                      funnel['sample']+=1
+                      if best is None or m['net_pct']>best[0]:best=(m['net_pct'],margin,floor,m)
+                      if m['win']<.75:continue
+                      funnel['win']+=1
+                      if m['net_pct']<=0:continue
+                      funnel['net']+=1
+                      if m['pf'] is not None and m['pf']<1.2:continue
+                      funnel['pf']+=1
+                      if m['dd_pct']>10:continue
+                      funnel['dd']+=1;candidates.append((m['net_pct'],margin,floor,m))
+              log('EXPECTANCY_FUNNEL',dict(symbol=S,hold=h,policies=16,funnel=funnel,best_with_sample=None if best is None else dict(margin=best[1],floor=best[2],validation=best[3])))
+              if not candidates:continue
+              _,margin,floor,vm=max(candidates,key=lambda x:x[0]);qualified+=1
+              mask=(mean.predict(X[test])>=stress+margin)&(quant.predict(X[test])>=floor)
+              rr=ledger(test,mask.astype(float),.5,h)
+              row=dict(symbol=S,hold=h,margin=margin,floor=floor,validation=vm,test=metric(rr,base),stress=metric(rr,stress),rolling=rolling(rr,int(ts[u]),int(ts[-1])))
+              results.append(row);log('EXPECTANCY_RESULT',row)
+          log('EXPECTANCY_SUMMARY',dict(symbol=S,models=fitted,policies=tested,validation_qualified=qualified,locked_test=len(results),positive_75_min100=sum(good(r['test'],100) and good(r['stress'],100) for r in results),rolling_1_7_30=sum(good(r['test'],100) and good(r['stress'],100) and all(r['rolling'][d]['status']=='PASS' for d in ('1','7','30')) for r in results),certified=0))
+          PY
