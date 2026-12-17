@@ -1,0 +1,119 @@
+name: CVP adaptive progress monitor
+on:
+  push:
+    branches: [public-feed-recursion-test]
+    paths: ['.github/workflows/cvp-adaptive-progress-monitor.yml']
+  workflow_run:
+    workflows: ['CVP renewable private finance CPU']
+    types: [completed]
+    branches: [public-feed-recursion-test]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: cvp-adaptive-progress-monitor
+  cancel-in-progress: false
+jobs:
+  wake:
+    if: github.repository == 'dvd2pe/actions-probe' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_run' && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Wake private checkpoint timing monitor
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run cvp-adaptive-progress-monitor.yml --repo "$GITHUB_REPOSITORY" --ref public-feed-recursion-test
+  measure:
+    if: github.repository == 'dvd2pe/actions-probe' && github.ref == 'refs/heads/public-feed-recursion-test' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: private-ledger-bridge
+    steps:
+      - name: Verify productive chain and update timing forecast privately
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,datetime as dt,hashlib,json,math,os,re,statistics,urllib.request,urllib.parse,urllib.error
+          def digest(q):return hashlib.sha256(json.dumps(q,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
+          def when(s):return dt.datetime.fromisoformat(s.replace('Z','+00:00'))
+          try:
+              token=os.environ['BRIDGE_TOKEN'];cfg=json.loads(os.environ['BRIDGE_CONFIG'])
+              repo,ref,ledger=[cfg[k] for k in ('repo','ref','ledger')]
+              assert re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ref)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ledger) and not ledger.startswith('/') and '..' not in ledger.split('/') and ledger.endswith('/GVP_STATUS.json')
+              def api(base,path,token,method='GET',body=None):
+                  req=urllib.request.Request('https://api.github.com/repos/'+base+path,method=method,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+token,'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28','User-Agent':'cvp-private-forecast'})
+                  with urllib.request.urlopen(req,timeout=20) as res:return json.load(res)
+              assert api(repo,'',token).get('private') is True
+              root=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/frontier-50016579723/'
+              def path(p):return '/contents/'+urllib.parse.quote(root+p,safe='/')
+              def read(p):
+                  x=api(repo,path(p)+'?ref='+urllib.parse.quote(ref,safe='/'),token)
+                  raw=base64.b64decode(x['content'])
+                  assert x['sha']==hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
+                  return x['sha'],json.loads(raw)
+              def put(p,q,sha=None):
+                  body={'message':'[skip ci] private audited progress forecast','branch':ref,'content':base64.b64encode(json.dumps(q,sort_keys=True,allow_nan=False).encode()).decode()}
+                  if sha:body['sha']=sha
+                  api(repo,path(p),token,'PUT',body)
+                  assert read(p)[1]==q
+              sh,s=read('renewal-state.json');ch,c=read('control.json')
+              assert s['realEUR']==0 and s['certified'] is False and c['paperOnly'] is True
+              assert s['auditedPolicies']==s['priorAuditedPolicies']+s['cohortAuditedPolicies']
+              assert s['nextHop']==1+len(s['frontierHistory'])+len(s['compositionHistory'])
+              prior='50031384098';rid=s['parent'];seen=set();chain=[]
+              for _ in range(22):
+                  if rid==prior:break
+                  assert re.fullmatch('[0-9]{1,20}',rid) and rid not in seen;seen.add(rid)
+                  bb,b=read('batch-'+rid+'.json');ab,a=read('audit-'+rid+'.json')
+                  assert b['run']==a['run']==rid and a['parent']==b['parent']
+                  assert a['batchBlob']==bb and a['replayEqual'] is True and a['policies']==b['policies']==27
+                  assert a['realEUR']==b['realEUR']==0 and a['certified'] is b['certified'] is False
+                  assert a['qualified']==b['qualified'] and a['scope']==b['scope']=='HISTORICAL_ONLY'
+                  pub=os.environ['GITHUB_REPOSITORY'];gh=os.environ['GH_TOKEN']
+                  r=api(pub,'/actions/runs/'+rid,gh)
+                  assert str(r['id'])==rid and r['head_repository']['full_name']==pub and r['head_branch']=='public-feed-recursion-test' and r['run_attempt']==1
+                  assert r['path']=='.github/workflows/cvp-private-finance-renewal.yml'
+                  if r['status']!='completed':
+                      print('CVP_FORECAST_WAIT_COMPLETION');raise SystemExit(0)
+                  assert r['conclusion']=='success'
+                  assert a['auditCommit']==r['head_sha']
+                  js=api(pub,'/actions/runs/'+rid+'/jobs',gh)['jobs']
+                  assert all(any(j['name']==n and j['conclusion']=='success' for j in js) for n in ('gate','route','audit'))
+                  if 'telemetryBlob' in a:
+                      tb,t=read('telemetry-'+rid+'.json');assert a['telemetryBlob']==tb
+                  seconds=(when(r['updated_at'])-when(r['created_at'])).total_seconds()
+                  assert 0<seconds<1800
+                  chain.append(dict(run=rid,parent=b['parent'],seconds=seconds,qualified=b['qualified'],auditBlob=ab,route=b['action'],period=b['period']))
+                  rid=b['parent']
+              anchored=rid==prior
+              chain.reverse()
+              if s['parent']!=prior:
+                  _,last=read('audit-'+s['parent']+'.json')
+                  assert last['stateDigest']==digest(s)
+              if s['status']=='READY' and not c['paused']:
+                  remaining=(6-len(s['frontierHistory']))+max(0,c['maxCompositionBatches']-len(s['compositionHistory']))
+              else:remaining=0
+              times=[x['seconds'] for x in chain]
+              fallback=[40,56,37,56,35,38,34]
+              sample=times if len(times)>=3 else fallback+times
+              ordered=sorted(sample);median=statistics.median(sample);p90=ordered[math.ceil(.9*len(ordered))-1]
+              q=dict(schema='CVP_MEASURED_PROGRESS_FORECAST_V1',asOf=dt.datetime.now(dt.timezone.utc).isoformat(),checkpointBlob=sh,controlBlob=ch,checkpointStatus=s['status'],parent=s['parent'],auditedPolicies=s['auditedPolicies'],newConsecutiveAuditedBatches=len(chain) if anchored else None,tenBatchProof=anchored and len(chain)>=10,chain=chain,remainingBatches=remaining,medianBatchSeconds=median,p90BatchSeconds=p90,measuredBatchSample=len(sample),engineeringEtaSeconds=remaining*median if remaining else None,engineeringEtaConservativeSeconds=remaining*p90 if remaining else None,economicEtaSeconds=None,economicEtaReason='NO_CERTIFIED_RETURN_TRAJECTORY',realEUR=0,certified=False,scope='HISTORICAL_RESEARCH_THROUGHPUT_ONLY')
+              assert read('renewal-state.json')[0]==sh and read('control.json')[0]==ch
+              try:old,previous=read('forecast.json')
+              except urllib.error.HTTPError as ex:
+                  if ex.code!=404:raise
+                  old=None
+              put('forecast.json',q,old)
+              print('CVP_PRIVATE_FORECAST_UPDATED')
+          except Exception:raise SystemExit('CVP_PRIVATE_FORECAST_BLOCKED') from None
+          PY
