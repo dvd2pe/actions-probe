@@ -28,6 +28,7 @@ jobs:
           from pathlib import Path
           import numpy as np,pandas as pd,qlib
           from qlib.data import D
+          from qlib.workflow import R
           from qlib.data.dataset import DatasetH
           from qlib.data.dataset.handler import DataHandlerLP
           from qlib.data.dataset.loader import StaticDataLoader
@@ -88,7 +89,8 @@ jobs:
           valid=ds.prepare('valid',col_set=['feature','label'],data_key=DataHandlerLP.DK_L)
           assert train.index.get_level_values('datetime').max()<valid.index.get_level_values('datetime').min()
           model=LGBModel(loss='mse',num_leaves=7,max_depth=3,min_data_in_leaf=30,learning_rate=.05,num_threads=2,verbosity=-1)
-          model.fit(ds,num_boost_round=60,early_stopping_rounds=10,verbose_eval=0)
+          with R.start(experiment_name='cvp_qlib_qualification',uri='sqlite:////tmp/cvp-qlib-tracking.db'):
+              model.fit(ds,num_boost_round=60,early_stopping_rounds=10,verbose_eval=0)
           pred=model.predict(ds,segment='valid');y=valid['label'].iloc[:,0].reindex(pred.index);assert len(pred)==len(y) and np.isfinite(pred).all() and np.isfinite(y).all()
           baseline=float(train['label'].iloc[:,0].mean());mae=float(np.mean(np.abs(pred-y)));base=float(np.mean(np.abs(baseline-y)))
           # No locked test or promotion in this engineering qualification.
