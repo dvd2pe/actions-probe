@@ -1,0 +1,167 @@
+name: CVP finance CPU supervisor pilot
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-finance-supervisor.yml']
+permissions:
+  contents: read
+concurrency:
+  group: cvp-finance-supervisor-pilot
+  cancel-in-progress: false
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install research-only independent backtest engine
+        run: |
+          python -m pip install --only-binary=:all: vectorbt==0.28.1 numpy==2.2.6 pandas==2.2.3 numba==0.61.2
+      - name: Verify identical cash accounting on market data
+        run: |
+          mkdir -p /tmp/cvp
+          python - <<'PY'
+          import csv,datetime,hashlib,io,json,os,urllib.request,zipfile
+          import numpy as np
+          import vectorbt as vbt
+          now=datetime.datetime.now(datetime.timezone.utc).date()
+          y,m=divmod(now.year*12+now.month-2,12);m+=1
+          month=f'{y:04d}-{m:02d}'
+          def get(url):
+              with urllib.request.urlopen(url,timeout=45) as r:return r.read(64*1024*1024+1)
+          histories={}
+          for symbol in ('BTCUSDT','ETHUSDT'):
+              fn=f'{symbol}-1h-{month}'
+              url=f'https://data.binance.vision/data/spot/monthly/klines/{symbol}/1h/{fn}.zip'
+              raw=get(url);assert len(raw)<64*1024*1024
+              assert hashlib.sha256(raw).hexdigest()==get(url+'.CHECKSUM').decode().split()[0].lower()
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  a=np.asarray([(int(x[0]),float(x[1]),float(x[4])) for x in csv.reader(io.TextIOWrapper(z.open(z.namelist()[0]))) if x and x[0].isdigit()],dtype=float)
+              assert len(a)>=672 and np.all(a[:,1:]>0)
+              ts=a[:,0].astype(np.int64);ts=np.where(ts>10**14,ts//1000,ts)
+              assert np.all(np.diff(ts)==3600000)
+              histories[symbol]=np.column_stack((ts,a[:,1:]))
+          assert np.array_equal(histories['BTCUSDT'][:,0],histories['ETHUSDT'][:,0])
+          checks=[]
+          for symbol,a in histories.items():
+              p=a[:,1]
+              for stride in (12,24,48):
+                  for fee in (0.,.0012,.00195):
+                      e=np.zeros(len(p),bool);x=e.copy()
+                      e[2:len(p)-stride:stride]=True
+                      ii=np.flatnonzero(e);x[ii+stride//2]=True
+                      pf=vbt.Portfolio.from_signals(p,e,x,init_cash=100.,fees=fee,freq='1h')
+                      manual=100.
+                      for i in ii:manual*=p[i+stride//2]/p[i]*(1-fee)/(1+fee)
+                      got=float(pf.final_value())
+                      assert int(pf.trades.closed.count())==len(ii)
+                      assert abs(got-manual)<1e-7,(symbol,stride,fee,got,manual)
+                      checks.append(abs(got-manual))
+          np.savez_compressed('/tmp/cvp/history.npz',**histories)
+          sha=hashlib.sha256(open('/tmp/cvp/history.npz','rb').read()).hexdigest()
+          receipt=dict(scope='REAL_MARKET_ACCOUNTING_PARITY',run=os.environ['GITHUB_RUN_ID'],checks=len(checks),max_abs_error=max(checks),rows=sum(len(a) for a in histories.values()),dataset_sha256=sha,engine=vbt.__version__,next='SCREEN_VOLATILITY_REGIMES',gpu=False,certified=0)
+          open('/tmp/cvp/qualification.json','w').write(json.dumps(receipt))
+          print('SUPERVISOR_QUALIFIED',json.dumps(receipt),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cvp-qualification
+          path: /tmp/cvp/
+          retention-days: 7
+          if-no-files-found: error
+  research:
+    needs: qualify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cvp-qualification
+          path: /tmp/cvp
+      - name: Verify predecessor and select allowed experiment
+        run: |
+          python3 - <<'PY'
+          import hashlib,json,os
+          r=json.load(open('/tmp/cvp/qualification.json'))
+          assert r['scope']=='REAL_MARKET_ACCOUNTING_PARITY' and r['run']==os.environ['GITHUB_RUN_ID'] and r['checks']==18 and r['max_abs_error']<1e-7 and r['next']=='SCREEN_VOLATILITY_REGIMES' and not r['gpu']
+          assert hashlib.sha256(open('/tmp/cvp/history.npz','rb').read()).hexdigest()==r['dataset_sha256']
+          print('SUPERVISOR_DECISION',json.dumps(dict(policy='DETERMINISTIC_ALLOWLIST',action=r['next'],source=r['dataset_sha256'],no_redownload=True)),flush=True)
+          PY
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install numerical engine
+        run: |
+          python -m pip install --only-binary=:all: numpy==2.2.6
+      - name: Execute regime-conditioned training and validation
+        run: |
+          python - <<'PY'
+          import numpy as np,itertools,json,os,hashlib
+          a=np.load('/tmp/cvp/history.npz');reports=[]
+          def replay(p,ix,lo,hi,hold,cost):
+              out=[];last=-1
+              for i in ix:
+                  e=i+2;j=e+hold
+                  if e<lo or e<=last:continue
+                  if j>=hi:break
+                  out.append(p[j]/p[e]*(1-cost/2)/(1+cost/2)-1);last=j
+              r=np.array(out);n=len(r)
+              eq=np.r_[1.,np.cumprod(1+r)];dd=float(np.max(1-eq/np.maximum.accumulate(eq)))
+              gain=float(r[r>0].sum());loss=float(-r[r<0].sum())
+              return dict(n=n,win=float(np.mean(r>0)) if n else None,net=float(eq[-1]-1),dd=dd,pf=gain/loss if loss else None)
+          def good(r,minimum):
+              return r['n']>=minimum and r['win']>=.75 and r['net']>0 and r['dd']<=.10 and (r['pf'] is None or r['pf']>=1.2)
+          for symbol in a.files:
+              p=a[symbol][:,1];c=a[symbol][:,2];n=len(p);t=int(.5*n);u=int(.7*n)
+              r=np.diff(np.log(c),prepend=np.log(c[0]));vol=np.zeros(n)
+              for i in range(24,n):vol[i]=np.std(r[i-24:i])
+              median=float(np.median(vol[24:t]));tested=0;selected=[];trainpass=0
+              for k,regime,direction,threshold,hold in itertools.product((3,6,12,24),('quiet','active'),(-1,1),(.002,.005,.01),(1,3,6,12)):
+                  x=np.zeros(n);x[k:]=c[k:]/c[:-k]-1
+                  mask=(vol<=median if regime=='quiet' else vol>median)&(direction*x>=threshold)
+                  mask[:24]=False;ix=np.flatnonzero(mask);tested+=1
+                  tr=replay(p,ix,0,t,hold,.0039)
+                  if not good(tr,20):continue
+                  trainpass+=1;va=replay(p,ix,t,u,hold,.0039)
+                  if good(va,10):selected.append((va['net'],(k,regime,direction,threshold,hold),ix,tr,va))
+              results=[]
+              if selected:
+                  _,policy,ix,tr,va=max(selected,key=lambda x:x[0])
+                  results.append(dict(policy=policy,train=tr,validation=va,test=replay(p,ix,u,n,policy[-1],.0024),stress=replay(p,ix,u,n,policy[-1],.0039)))
+              reports.append(dict(symbol=symbol,policies=tested,training_pass=trainpass,validation_pass=len(selected),locked=results))
+          result=dict(scope='BOUNDED_RESEARCH_ONLY',run=os.environ['GITHUB_RUN_ID'],source_sha256=hashlib.sha256(open('/tmp/cvp/history.npz','rb').read()).hexdigest(),reports=reports,certified=0,next='HOLD_INSUFFICIENT_INDEPENDENT_HISTORY',real_orders=0)
+          open('/tmp/cvp/research.json','w').write(json.dumps(result,allow_nan=False))
+          print('SUPERVISOR_RESEARCH',json.dumps(result,allow_nan=False),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cvp-research
+          path: /tmp/cvp/research.json
+          retention-days: 7
+          if-no-files-found: error
+  verify:
+    needs: research
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cvp-qualification
+          path: /tmp/q
+      - uses: actions/download-artifact@v4
+        with:
+          name: cvp-research
+          path: /tmp/r
+      - name: Verify lineage, scope and stop boundary
+        run: |
+          python3 - <<'PY'
+          import json,hashlib,os
+          a=json.load(open('/tmp/q/qualification.json'));b=json.load(open('/tmp/r/research.json'))
+          assert a['run']==b['run']==os.environ['GITHUB_RUN_ID']
+          assert a['dataset_sha256']==b['source_sha256']==hashlib.sha256(open('/tmp/q/history.npz','rb').read()).hexdigest()
+          assert a['checks']==18 and len(b['reports'])==2 and all(r['policies']==192 for r in b['reports'])
+          assert b['certified']==b['real_orders']==0 and b['next']=='HOLD_INSUFFICIENT_INDEPENDENT_HISTORY'
+          print('SUPERVISOR_COMPLETE',json.dumps(dict(stages=3,checks=18,policies=384,manual_intermediate_prompts=0,glm_inference=False,gpu=False,certified=0,stop=b['next'])),flush=True)
+          PY
