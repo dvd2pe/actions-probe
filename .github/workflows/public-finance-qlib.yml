@@ -1,0 +1,96 @@
+name: CVP public Qlib market data qualification
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-finance-qlib.yml']
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DIGEST: 1b6cafc29db06e48ea8bfc6515d5d89eec65844beb696ce71e5d459804ba57c1
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned Qlib research stack
+        run: |
+          python -m pip install pyqlib==0.9.7 numpy==2.2.6 pandas==2.2.3 lightgbm==4.6.0
+      - name: Verify permanent dataset, Qlib data provider and causal features
+        run: |
+          python - <<'PY'
+          import base64,hashlib,io,json,os,subprocess
+          from pathlib import Path
+          import numpy as np,pandas as pd,qlib
+          from qlib.data import D
+          from qlib.data.dataset import DatasetH
+          from qlib.data.dataset.handler import DataHandlerLP
+          from qlib.data.dataset.loader import StaticDataLoader
+          from qlib.contrib.model.gbdt import LGBModel
+          root=Path('/tmp/cvp-qlib');root.mkdir()
+          d=os.environ['DIGEST'];repo='repos/'+os.environ['GITHUB_REPOSITORY']+'/contents/'
+          def read(p):
+              e=json.loads(subprocess.check_output(['gh','api',repo+p+'?ref=lab/public-prediction-controls']))
+              return base64.b64decode(e['content']),e['sha']
+          m,_=read('.cvp/datasets/'+d+'.json');m=json.loads(m);b,blob=read(m['path'])
+          assert m['scope']=='PUBLIC_MARKET_DATA_ONLY' and m['sha256']==d==hashlib.sha256(b).hexdigest() and blob==m['git_blob_sha']
+          a=np.load(io.BytesIO(b),allow_pickle=False);assert set(a.files)=={'BTCUSDT','ETHUSDT'}
+          # Aggregate to UTC days for the standard Qlib daily provider. Retain all
+          # seven days of crypto trading, with no stock-market calendar substitution.
+          days=None;daily={}
+          for sym in a.files:
+              v=a[sym];assert v.shape==(8760,6) and np.all(np.diff(v[:,0])==3600000)
+              f=pd.DataFrame(v[:,1:],index=pd.to_datetime(v[:,0],unit='ms'),columns=['open','high','low','close','volume'])
+              g=f.resample('D').agg({'open':'first','high':'max','low':'min','close':'last','volume':'sum'})
+              assert len(g)==365 and g.notna().all().all()
+              if days is None:days=g.index
+              else:assert days.equals(g.index)
+              daily[sym]=g
+              p=root/'features'/sym.lower();p.mkdir(parents=True)
+              for col in g.columns:np.r_[0.,g[col].to_numpy()].astype('<f4').tofile(p/(col+'.day.bin'))
+          (root/'calendars').mkdir();(root/'instruments').mkdir()
+          (root/'calendars/day.txt').write_text(''.join(x.strftime('%Y-%m-%d')+'\n' for x in days))
+          (root/'instruments/all.txt').write_text(''.join(sym+'\t'+days[0].strftime('%Y-%m-%d')+'\t'+days[-1].strftime('%Y-%m-%d')+'\n' for sym in daily))
+          qlib.init(provider_uri=str(root),region='us',kernels=1,expression_cache=None,dataset_cache=None)
+          fields=['$open','$close','Ref($close, 1)','$close/Ref($close, 1)-1','$close/Mean($close, 5)-1','Std($close/Ref($close, 1)-1, 10)','$volume/Mean($volume, 5)-1']
+          frame=D.features(list(daily),fields,start_time=days[0],end_time=days[-1],freq='day')
+          assert len(frame)==730
+          maxerr=0.;checks=0
+          for sym,g in daily.items():
+              x=frame.xs(sym,level='instrument').sort_index();c=g.close.astype('float32');vol=g.volume.astype('float32')
+              refs=[g.open,g.close,c.shift(1),c/c.shift(1)-1,c/c.rolling(5,min_periods=1).mean()-1,(c/c.shift(1)-1).rolling(10,min_periods=1).std(),vol/vol.rolling(5,min_periods=1).mean()-1]
+              for k,z in enumerate(refs):
+                  # Ignore initial warm-up where expression implementations can differ.
+                  actual=x.iloc[20:,k].to_numpy();expected=z.iloc[20:].to_numpy()
+                  assert np.allclose(actual,expected,rtol=2e-5,atol=2e-6),(sym,fields[k],float(np.max(np.abs(actual-expected))))
+                  maxerr=max(maxerr,float(np.max(np.abs(actual-expected)/np.maximum(1.,np.abs(expected)))));checks+=1
+          print('QLIB_PROVIDER_PASS',json.dumps(dict(rows=len(frame),checks=checks,max_scaled_error=maxerr,sha256=d,market_downloads=0)),flush=True)
+          # Qlib model/handler integration. Features at completed close i, entry
+          # open i+2, exit open i+3. Purge last three signal days before each split.
+          rows=[]
+          for sym,g in daily.items():
+              x=frame.xs(sym,level='instrument').sort_index().iloc[:,3:].copy()
+              x.columns=['ret1','trend5','vol10','volume5']
+              x['label']=g.open.shift(-3)/g.open.shift(-2)-1
+              x['instrument']=sym;x['datetime']=x.index;rows.append(x)
+          z=pd.concat(rows).set_index(['datetime','instrument']).sort_index().dropna()
+          z.columns=pd.MultiIndex.from_tuples([('feature',x) if x!='label' else ('label','LABEL0') for x in z.columns])
+          t=days[164];u=days[237]
+          segments=dict(train=(days[20],days[161]),valid=(t,days[234]),test=(u,days[361]))
+          handler=DataHandlerLP(data_loader=StaticDataLoader(config=z),infer_processors=[],learn_processors=[])
+          ds=DatasetH(handler=handler,segments=segments)
+          train=ds.prepare('train',col_set=['feature','label'],data_key=DataHandlerLP.DK_L)
+          valid=ds.prepare('valid',col_set=['feature','label'],data_key=DataHandlerLP.DK_L)
+          assert train.index.get_level_values('datetime').max()<valid.index.get_level_values('datetime').min()
+          model=LGBModel(loss='mse',num_leaves=7,max_depth=3,min_data_in_leaf=30,learning_rate=.05,num_threads=2,verbosity=-1)
+          model.fit(ds,num_boost_round=60,early_stopping_rounds=10,verbose_eval=0)
+          pred=model.predict(ds,segment='valid');y=valid['label'].iloc[:,0].reindex(pred.index);assert len(pred)==len(y) and np.isfinite(pred).all() and np.isfinite(y).all()
+          baseline=float(train['label'].iloc[:,0].mean());mae=float(np.mean(np.abs(pred-y)));base=float(np.mean(np.abs(baseline-y)))
+          # No locked test or promotion in this engineering qualification.
+          print('QLIB_MODEL_PASS',json.dumps(dict(train=len(train),validation=len(valid),features=4,mae=mae,baseline_mae=base,improves_baseline=mae<base,locked_tests=0,certified=0,real_orders=0,scope='FRAMEWORK_INTEGRATION_ONLY')),flush=True)
+          PY
