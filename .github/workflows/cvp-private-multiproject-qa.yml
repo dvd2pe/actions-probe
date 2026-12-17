@@ -1,0 +1,121 @@
+name: CVP private multiproject CPU relay
+on:
+  push:
+    branches: [public-feed-recursion-test]
+    paths: ['.github/workflows/cvp-private-multiproject-qa.yml']
+permissions:
+  contents: read
+concurrency:
+  group: cvp-private-multiproject-qa
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: github.repository == 'dvd2pe/actions-probe' && github.ref == 'refs/heads/public-feed-recursion-test' && github.run_attempt == 1
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        lane: [duolinguo, voice]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: private-ledger-bridge
+    env:
+      CVP_LANE: ${{ matrix.lane }}
+    steps:
+      - name: Fetch and verify immutable private QA pack
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,hashlib,json,os,pathlib,re,urllib.request,urllib.parse
+          try:
+              token=os.environ['BRIDGE_TOKEN']; c=json.loads(os.environ['BRIDGE_CONFIG'])
+              repo,ref,ledger=[c[k] for k in ('repo','ref','ledger')]
+              assert re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ref)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ledger) and not ledger.startswith('/') and '..' not in ledger.split('/') and ledger.endswith('/GVP_STATUS.json')
+              def get(p):
+                  req=urllib.request.Request('https://api.github.com/repos/'+repo+p,headers={'Authorization':'Bearer '+token,'Accept':'application/vnd.github+json','User-Agent':'cvp-private-qa'})
+                  with urllib.request.urlopen(req,timeout=20) as res:return json.load(res)
+              assert get('').get('private') is True
+              root=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/multiproject-qa-d061646/'
+              x=get('/contents/'+urllib.parse.quote(root+'inputs.json',safe='/')+'?ref='+urllib.parse.quote(ref,safe=''))
+              raw=base64.b64decode(x['content'])
+              assert len(raw)<1000000 and x['sha']=='4cfdba97dba8626fa1c9cdf1eeb9518178f6d41b'==hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
+              q=json.loads(raw);assert q['schema']=='CVP_PRIVATE_MULTIPROJECT_QA_V1' and q['revision']=='d061646c22509ffbdf734cd41f94da00b9e32c42'
+              lane=os.environ['CVP_LANE'];assert lane in ('duolinguo','voice')
+              d=pathlib.Path(os.environ['RUNNER_TEMP'])/'cvp-lane';d.mkdir(mode=0o700)
+              files=q['lanes'][lane];assert len(files)==(3 if lane=='duolinguo' else 8)
+              for f in files:
+                  p=d/f['name'];assert p.resolve().is_relative_to(d.resolve())
+                  raw=f['content'].encode();assert f['blob']==hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
+                  p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(raw)
+              print('CVP_PRIVATE_LANE_INPUTS_VERIFIED')
+          except Exception:raise SystemExit('CVP_PRIVATE_LANE_INPUTS_BLOCKED') from None
+          PY
+      - name: Execute isolated lane QA without bridge credentials
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os,pathlib,subprocess,re,json,time
+          d=pathlib.Path(os.environ['RUNNER_TEMP'])/'cvp-lane';lane=os.environ['CVP_LANE']
+          env={'PATH':os.environ['PATH'],'HOME':str(d),'PYTHONNOUSERSITE':'1'}
+          def run(cmd):
+              r=subprocess.run(cmd,cwd=d,env=env,capture_output=True,text=True,timeout=100)
+              if r.returncode:raise SystemExit('CVP_PRIVATE_LANE_EXECUTION_FAILED')
+              return r
+          start=time.monotonic()
+          if lane=='duolinguo':
+              t=run(['python3','-I','strict_gate.py','--test'])
+              assert 'Ran 3 tests' in t.stderr
+              r=run(['python3','-I','strict_gate.py'])
+              v=json.loads(r.stdout.split('CVP_DUO_STRICT_QA ',1)[1])
+              assert (v['views'],v['regions'],v['regression_regions'],v['strict_candidates'])==(5,111,13,2)
+              assert v['product_certified'] is False and v['android_verified'] is False and v['promoted'] is False
+              metrics={'unitTests':3,'views':v['views'],'regions':v['regions'],'regressionRegions':v['regression_regions'],'strictCandidates':v['strict_candidates'],'deficitRegions':sum(len(z['debt']) for z in v['rows']),'scope':v['scope']}
+          else:
+              v=json.loads(run(['node','cvp-process-restart.test.mjs']).stdout)
+              assert v['scope']=='local_jvm_qa_only' and v['controllerProcesses']==3 and v['workerProcesses']==2 and v['duplicateAfterProcessRestart']==0 and v['durableHandoff'] is True and v['goalComplete'] is False
+              metrics=v
+          q={'schema':'CVP_PRIVATE_LANE_CPU_QA_V1','lane':lane,'metrics':metrics,'elapsedSeconds':round(time.monotonic()-start,3),'passed':True,'realGlm':False,'productionDispatch':False,'productCertified':False}
+          (d/'result.json').write_text(json.dumps(q,sort_keys=True,allow_nan=False))
+          print('CVP_PRIVATE_LANE_QA_PASS')
+          PY
+      - name: Persist lane receipt privately
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,json,os,pathlib,urllib.request,urllib.parse,urllib.error,time
+          try:
+              c=json.loads(os.environ['BRIDGE_CONFIG']);repo,ref,ledger=[c[k] for k in ('repo','ref','ledger')]
+              d=pathlib.Path(os.environ['RUNNER_TEMP'])/'cvp-lane'
+              q=json.loads((d/'result.json').read_text());assert q['passed'] is True and q['productCertified'] is False and q['productionDispatch'] is False and q['lane']==os.environ['CVP_LANE']
+              q.update(auditRun=os.environ['GITHUB_RUN_ID'],auditRepository=os.environ['GITHUB_REPOSITORY'],auditCommit=os.environ['GITHUB_SHA'],inputPackBlob='4cfdba97dba8626fa1c9cdf1eeb9518178f6d41b')
+              p=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/multiproject-qa-d061646/audit-'+q['auditRun']+'-'+q['lane']+'.json'
+              url='https://api.github.com/repos/'+repo+'/contents/'+urllib.parse.quote(p,safe='/')
+              h={'Authorization':'Bearer '+os.environ['BRIDGE_TOKEN'],'Accept':'application/vnd.github+json','User-Agent':'cvp-private-qa'}
+              body={'message':'[skip ci] private lane QA receipt','branch':ref,'content':base64.b64encode(json.dumps(q,sort_keys=True,allow_nan=False).encode()).decode()}
+              def read():
+                  with urllib.request.urlopen(urllib.request.Request(url+'?ref='+urllib.parse.quote(ref,safe=''),headers=h),timeout=20) as res:return json.loads(base64.b64decode(json.load(res)['content']))
+              for i in range(3):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url,data=json.dumps(body).encode(),method='PUT',headers=h),timeout=30) as res:assert res.status==201
+                      break
+                  except urllib.error.HTTPError as ex:
+                      if ex.code not in (409,422):raise
+                      try:assert read()==q;break
+                      except urllib.error.HTTPError as missing:
+                          if missing.code!=404 or i==2:raise
+                          time.sleep(2)
+              assert read()==q
+              print('CVP_PRIVATE_LANE_RECEIPT_PERSISTED')
+          except Exception:raise SystemExit('CVP_PRIVATE_LANE_RECEIPT_BLOCKED') from None
+          PY
+      - name: Remove private temporary files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/cvp-lane"
