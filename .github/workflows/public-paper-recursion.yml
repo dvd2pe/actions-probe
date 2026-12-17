@@ -113,7 +113,9 @@ jobs:
           print('PAPER_PREFLIGHT_OK')
           def market(path,timeout=1.5):
               started=now()
-              req=urllib.request.Request('https://api.exchange.coinbase.com'+path,headers={'Cache-Control':'no-cache','Accept':'application/json','User-Agent':'public-paper-research/1.0'})
+              # Unique public request URL prevents a proxy from reusing a stale book or candle response.
+              url='https://api.exchange.coinbase.com'+path+('&' if '?' in path else '?')+'_cvp_ts='+str(time.time_ns())
+              req=urllib.request.Request(url,headers={'Cache-Control':'no-cache, no-store','Pragma':'no-cache','Accept':'application/json','User-Agent':'public-paper-research/1.0'})
               with urllib.request.urlopen(req,timeout=timeout) as r:
                   d=json.load(r); received=now(); date=email.utils.parsedate_to_datetime(r.headers['Date']).timestamp()*1000
                   if received-started>1500 or abs(received-date)>3000 or int(r.headers.get('Age','0'))!=0:raise ValueError('STALE_HTTP')
