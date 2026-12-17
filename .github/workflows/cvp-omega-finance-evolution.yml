@@ -1,0 +1,136 @@
+name: OMEGA Finance bounded evolution
+on:
+  push:
+    branches: [public-feed-recursion-test]
+    paths: ['.github/workflows/cvp-omega-finance-evolution.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: omega-finance-evolution
+  cancel-in-progress: false
+jobs:
+  evolve:
+    if: github.repository == 'dvd2pe/actions-probe' && github.ref == 'refs/heads/public-feed-recursion-test' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: private-ledger-bridge
+    outputs:
+      again: ${{ steps.persist.outputs.again }}
+    steps:
+      - name: Fetch pinned private inputs
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,hashlib,json,os,pathlib,re,urllib.request,urllib.parse,urllib.error
+          try:
+              token=os.environ['BRIDGE_TOKEN'];cfg=json.loads(os.environ['BRIDGE_CONFIG']);repo,ref,ledger=[cfg[k] for k in ('repo','ref','ledger')]
+              assert re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ref)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ledger) and not ledger.startswith('/') and '..' not in ledger.split('/') and ledger.endswith('/GVP_STATUS.json')
+              def api(p):
+                  req=urllib.request.Request('https://api.github.com/repos/'+repo+p,headers={'Authorization':'Bearer '+token,'Accept':'application/vnd.github+json','User-Agent':'omega-finance-evolution'})
+                  with urllib.request.urlopen(req,timeout=20) as res:return json.load(res)
+              assert api('')['private'] is True
+              root=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/decentralized-omega-v1/instances/finance/'
+              d=pathlib.Path(os.environ['RUNNER_TEMP'])/'omega-evolution';d.mkdir(mode=0o700)
+              def raw(p,optional=False):
+                  try:x=api('/contents/'+urllib.parse.quote(root+p,safe='/')+'?ref='+urllib.parse.quote(ref,safe=''))
+                  except urllib.error.HTTPError as ex:
+                      if optional and ex.code==404:return None,None
+                      raise
+                  r=base64.b64decode(x['content']);assert len(r)<4000000 and x['sha']==hashlib.sha1(b'blob '+str(len(r)).encode()+b'\0'+r).hexdigest()
+                  return x['sha'],r
+              for name,local,pin in [('evolution_planner_v1.py','planner.py','94c4ad4e9ae15d2934480f9cbf87f6ec5730d9af'),('finance_decision_v1.py','decision.py','4b582ff5cc73044d0f417067f7d7b580d4913466')]:
+                  sha,r=raw(name);assert sha==pin;(d/local).write_bytes(r)
+              lb,l=raw('operational-ledger.json');sb,s=raw('steering.json');pb,p=raw('evolution-state.json',True)
+              (d/'input.json').write_text(json.dumps(dict(ledger=json.loads(l),steering=json.loads(s),prior=json.loads(p) if p else None,source=lb),allow_nan=False))
+              (d/'meta.json').write_text(json.dumps(dict(ledger=lb,steering=sb,prior=pb)))
+              print('OMEGA_EVOLUTION_INPUTS_VERIFIED')
+          except Exception:raise SystemExit('OMEGA_EVOLUTION_INPUT_BLOCKED') from None
+          PY
+      - name: Generate bounded self-prompt, execute allowlisted QA, independently replay
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json,os,pathlib,subprocess
+          d=pathlib.Path(os.environ['RUNNER_TEMP'])/'omega-evolution';env={'PATH':os.environ['PATH'],'HOME':str(d)}
+          data=(d/'input.json').read_bytes()
+          def run(args,data=None):
+              return subprocess.run(['python3','-I',*args],cwd=d,env=env,input=data,capture_output=True,timeout=40,check=True).stdout
+          run(['planner.py','--test'])
+          a=run(['planner.py'],data);assert a==run(['planner.py'],data)
+          p=json.loads(a);selected=p['selected'];p['executed']=None
+          if selected:
+              task=selected['task'];assert task in ('AUTHORITY_QA','DECISION_QA')
+              try:
+                  if task=='AUTHORITY_QA':
+                      x=run(['-c',"import sys,json;sys.path.insert(0,'.');from planner import authority_qa;print(json.dumps(authority_qa(),sort_keys=True))"])
+                      assert x==run(['-c',"import sys,json;sys.path.insert(0,'.');from planner import authority_qa;print(json.dumps(authority_qa(),sort_keys=True))"])
+                      receipt=json.loads(x)
+                  else:
+                      run(['decision.py','--test']);receipt=dict(scope='PINNED_DECISION_CONTRACT_TESTS_ONLY',productionVerified=False)
+                  result=dict(status='QA_PASS',receipt=receipt)
+              except (subprocess.SubprocessError,AssertionError,ValueError):
+                  result=dict(status='QA_FAILED',receipt=dict(scope='ISOLATED_QA_FAILURE_NO_PROMOTION'))
+              p['history'][task]=result;p['executed']=task
+              print('OMEGA_EVOLUTION_QA_PASS' if result['status']=='QA_PASS' else 'OMEGA_EVOLUTION_QA_FAILED')
+          else:print('OMEGA_EVOLUTION_NO_READY_ACTION')
+          (d/'output.json').write_text(json.dumps(p,sort_keys=True,allow_nan=False))
+          print('OMEGA_EVOLUTION_PLAN_REPLAY_PASS')
+          PY
+      - name: Persist private evolution checkpoint with compare-and-swap
+        id: persist
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,json,os,pathlib,urllib.request,urllib.parse,urllib.error
+          try:
+              cfg=json.loads(os.environ['BRIDGE_CONFIG']);repo,ref,ledger=[cfg[k] for k in ('repo','ref','ledger')]
+              d=pathlib.Path(os.environ['RUNNER_TEMP'])/'omega-evolution';m=json.loads((d/'meta.json').read_text());q=json.loads((d/'output.json').read_text())
+              assert q['project']=='finance' and q['realEUR']==0 and q['certified'] is False and q['modelInvoked'] is False
+              assert q['scope']=='BOUNDED_EVOLUTION_QA_ONLY'
+              root=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/decentralized-omega-v1/instances/finance/'
+              h={'Authorization':'Bearer '+os.environ['BRIDGE_TOKEN'],'Accept':'application/vnd.github+json','User-Agent':'omega-finance-evolution'}
+              def url(p):return 'https://api.github.com/repos/'+repo+'/contents/'+urllib.parse.quote(root+p,safe='/')
+              def get(p,optional=False):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url(p)+'?ref='+urllib.parse.quote(ref,safe='/'),headers=h),timeout=20) as res:return json.load(res)
+                  except urllib.error.HTTPError as ex:
+                      if optional and ex.code==404:return None
+                      raise
+              assert get('steering.json')['sha']==m['steering']
+              old=get('evolution-state.json',True);assert (old['sha'] if old else None)==m['prior']
+              q['run']=os.environ['GITHUB_RUN_ID']
+              payload={'message':'[skip ci] private bounded evolution checkpoint','branch':ref,'content':base64.b64encode(json.dumps(q,sort_keys=True,allow_nan=False).encode()).decode()}
+              if old:payload['sha']=old['sha']
+              with urllib.request.urlopen(urllib.request.Request(url('evolution-state.json'),data=json.dumps(payload).encode(),method='PUT',headers=h),timeout=30) as res:assert res.status in (200,201)
+              assert json.loads(base64.b64decode(get('evolution-state.json')['content']))==q
+              again=q['executed'] is not None and q['history'][q['executed']]['status']=='QA_PASS'
+              with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('again='+str(again).lower()+'\n')
+              print('OMEGA_EVOLUTION_CHECKPOINT_VERIFIED')
+          except Exception:raise SystemExit('OMEGA_EVOLUTION_PERSIST_BLOCKED') from None
+          PY
+      - name: Remove private temporary inputs
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/omega-evolution"
+  wake:
+    needs: evolve
+    if: needs.evolve.outputs.again == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Wake next bounded evolution action
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run cvp-omega-finance-evolution.yml --repo "$GITHUB_REPOSITORY" --ref public-feed-recursion-test
