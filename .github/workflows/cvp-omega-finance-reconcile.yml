@@ -66,7 +66,7 @@ jobs:
                   return x['sha'],r
               def load(p,optional=False):
                   sha,r=raw(p,optional);return sha,json.loads(r) if r is not None else None
-              for path,name,expected in [(omega+'decentralized_supervisor.py','decentralized_supervisor.py','a793b8a943e2439561572f6cc09f9141662caaa9'),(inst+'finance_reconciler_v9.py','finance_reconciler.py','51a0f9a465d64c2f91c7bb75861b2f3e4464389c'),(inst+'wallclock_diagnostics_v1.py','wallclock_diagnostics.py','88b03727cc5e4f84fa2ff818d77620ebc94f2951'),(inst+'timing_tournament_v1.py','timing_tournament.py','078b36c0abf4f241a70818d970eddb5fac7358ed'),(inst+'finance_decision_v1.py','finance_decision.py','4b582ff5cc73044d0f417067f7d7b580d4913466')]:
+              for path,name,expected in [(omega+'decentralized_supervisor.py','decentralized_supervisor.py','a793b8a943e2439561572f6cc09f9141662caaa9'),(inst+'finance_reconciler_v10.py','finance_reconciler.py','764db786c813035597ac83b11635ba086eb9327a'),(inst+'wallclock_diagnostics_v1.py','wallclock_diagnostics.py','88b03727cc5e4f84fa2ff818d77620ebc94f2951'),(inst+'timing_tournament_v1.py','timing_tournament.py','078b36c0abf4f241a70818d970eddb5fac7358ed'),(inst+'finance_decision_v1.py','finance_decision.py','4b582ff5cc73044d0f417067f7d7b580d4913466')]:
                   sha,r=raw(path);assert sha==expected;(d/name).write_bytes(r)
               sh,shadow=load(inst+'ledger.json');st,steering=load(inst+'steering.json');old,prior=load(inst+'operational-ledger.json',True)
               mb,market=load(ledger);rb,research=load(relay+'renewal-state.json');pb,proof=load(relay+'one-shot-ten-batch-proof.json')
@@ -178,7 +178,20 @@ jobs:
                   jj=api(pub,'/actions/runs/'+rid+'/jobs',gh)['jobs']
                   assert all(any(j['name']==n and j['conclusion']=='success' for j in jj) for n in ('screen','audit'))
               engineering=dict(compilerAudit=eaudit,compilerAuditBlob=ea,compilerReceipt=ereceipt,compilerReceiptBlob=er,canaryAudit=caudit,canaryAuditBlob=ca,canaryReceipt=creceipt,canaryReceiptBlob=cr)
-              data=dict(shadow=shadow,steering=steering,prior=prior,market=market,research=research,proof=proof,chain=chain,priority=priority,now=dt.datetime.now(dt.timezone.utc).isoformat(),newDecisionInputs=decision_inputs,completionTimes=completed_times,freshResearch=fresh,glmTraining=glm_training,engineering=engineering)
+              economic=[]
+              for name,rid,stem,audit_name,receipt_pin,audit_pin,wf in [
+                  ('EMPIRICAL_REGIME','50092148280','empirical-regime-','empirical-regime-2026-audit.json','98ee5ecdd9de17031a74b9cf0d083b8353d4d1c0','a38c8f80c51caf9453bf7d1d3e8ce58db78a5200','cvp-omega-empirical-regime.yml'),
+                  ('POOLED_REGIME','50092875135','pooled-regime-','pooled-regime-2026-audit.json','6c324532308803d4b5f586a2983ba3264593307c','080c4a2ad66ef1f29265f1aab9d803a12bcae281','cvp-omega-pooled-regime.yml'),
+                  ('REGIME_MULTIDAY','50092349906','regime-multiday-','regime-multiday-202501-audit.json','0f58d4d29cc173ef33e5457f6e3fd134c7ab609f','3b6562ddefec69c2ef68a8b6a4c9fbed8b6b2660','cvp-omega-regime-multiday.yml'),
+                  ('PERSISTENT_TREND','50093357180','persistent-trend-','persistent-trend-2024-audit.json','3d406c2b568933c7f912835522fbd7fa63bd9ea8','48da15cebe56099962fa96a2f47b878e9ddd90af','cvp-omega-persistent-trend.yml')]:
+                  b,r=load(inst+'research/'+stem+rid+'.json');a,q=load(inst+'research/'+audit_name)
+                  assert b==receipt_pin and a==audit_pin
+                  rr=api(pub,'/actions/runs/'+rid,gh)
+                  assert rr['status']=='completed' and rr['conclusion']=='success' and rr['run_attempt']==1 and rr['head_repository']['full_name']==pub and rr['head_branch']=='public-feed-recursion-test' and rr['path']=='.github/workflows/'+wf
+                  jj=api(pub,'/actions/runs/'+rid+'/jobs',gh)['jobs']
+                  assert all(any(j['name']==n and j['conclusion']=='success' for j in jj) for n in ('screen','audit'))
+                  economic.append(dict(name=name,receipt=r,receiptBlob=b,audit=q,auditBlob=a))
+              data=dict(shadow=shadow,steering=steering,prior=prior,market=market,research=research,proof=proof,chain=chain,priority=priority,now=dt.datetime.now(dt.timezone.utc).isoformat(),newDecisionInputs=decision_inputs,completionTimes=completed_times,freshResearch=fresh,glmTraining=glm_training,engineering=engineering,economicCohorts=economic)
               (d/'input.json').write_text(json.dumps(data,allow_nan=False))
               (d/'meta.json').write_text(json.dumps(dict(shadow=sh,steering=st,prior=old,market=mb,research=rb,proof=pb)))
               print('OMEGA_FINANCE_INPUTS_VERIFIED')
