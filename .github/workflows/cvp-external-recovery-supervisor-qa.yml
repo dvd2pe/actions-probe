@@ -34,7 +34,7 @@ jobs:
                   with urllib.request.urlopen(req,timeout=20) as res:return json.load(res)
               assert get('').get('private') is True
               root=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/supervisor-qa-df39bf6/'
-              hashes={'global_supervisor_omega.py':'a9d5e84b2308a2a19f0bf60385b495aa1a4e0f07','portfolio_director.py':'333463419f012719c10ecb39ea713d1445592927','worker.py':'b14deba72b3933103ce3544295b9209d618bd556'}
+              hashes={'global_supervisor_omega_eta.py':'e3ba9db879622b7b848913e421b2485750712a48','portfolio_director.py':'333463419f012719c10ecb39ea713d1445592927','worker.py':'b14deba72b3933103ce3544295b9209d618bd556'}
               d=pathlib.Path(os.environ['RUNNER_TEMP'])/'cvp-supervisor-qa';d.mkdir(mode=0o700)
               for p,sha in hashes.items():
                   x=get('/contents/'+urllib.parse.quote(root+p,safe='/')+'?ref='+urllib.parse.quote(ref,safe=''))
@@ -52,7 +52,7 @@ jobs:
           d=pathlib.Path(os.environ['RUNNER_TEMP'])/'cvp-supervisor-qa'
           env={'PATH':os.environ['PATH'],'HOME':str(d),'PYTHONNOUSERSITE':'1'}
           suites={}
-          for name,cmd in [('supervisor',['python3','-I','global_supervisor_omega.py','--test']),('director',['python3','-I','portfolio_director.py']),('worker_syntax',['python3','-I','-m','py_compile','worker.py'])]:
+          for name,cmd in [('supervisor',['python3','-I','global_supervisor_omega_eta.py','--test']),('director',['python3','-I','portfolio_director.py']),('worker_syntax',['python3','-I','-m','py_compile','worker.py'])]:
               r=subprocess.run(cmd,cwd=d,env=env,capture_output=True,text=True,timeout=90)
               match=re.search(r'Ran (\d+) tests? in ',r.stderr)
               suites[name]={'passed':r.returncode==0,'tests':int(match.group(1)) if match else None,'returncode':r.returncode}
@@ -73,7 +73,7 @@ jobs:
               d=pathlib.Path(os.environ['RUNNER_TEMP'])/'cvp-supervisor-qa'
               q=json.loads((d/'result.json').read_text())
               assert q['schema']=='CVP_PRIVATE_SUPERVISOR_CPU_QA_V1' and q['realGlm'] is False and q['productionDispatch'] is False
-              q.update(auditRun=os.environ['GITHUB_RUN_ID'],auditRepository=os.environ['GITHUB_REPOSITORY'],auditCommit=os.environ['GITHUB_SHA'],sourceRevision='a7ecd13763ac3fc42116f4aef40f758fef717eaa',supervisorBlob='a9d5e84b2308a2a19f0bf60385b495aa1a4e0f07',directorBlob='333463419f012719c10ecb39ea713d1445592927',workerBlob='b14deba72b3933103ce3544295b9209d618bd556')
+              q.update(auditRun=os.environ['GITHUB_RUN_ID'],auditRepository=os.environ['GITHUB_REPOSITORY'],auditCommit=os.environ['GITHUB_SHA'],sourceRevision='946c71979b13c2d5fe02d60a53006c5d80f3acf5',supervisorBlob='e3ba9db879622b7b848913e421b2485750712a48',directorBlob='333463419f012719c10ecb39ea713d1445592927',workerBlob='b14deba72b3933103ce3544295b9209d618bd556')
               p=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/supervisor-qa-df39bf6/audit-'+q['auditRun']+'.json'
               url='https://api.github.com/repos/'+repo+'/contents/'+urllib.parse.quote(p,safe='/')
               headers={'Authorization':'Bearer '+os.environ['BRIDGE_TOKEN'],'Accept':'application/vnd.github+json','User-Agent':'cvp-private-qa'}
