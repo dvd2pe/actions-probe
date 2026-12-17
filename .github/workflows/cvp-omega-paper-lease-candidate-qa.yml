@@ -1,0 +1,102 @@
+name: OMEGA Finance paper lease candidate QA
+on:
+  push:
+    branches: [public-feed-recursion-test]
+    paths: ['.github/workflows/cvp-omega-paper-lease-candidate-qa.yml']
+permissions:
+  contents: read
+concurrency:
+  group: omega-finance-paper-lease-candidate-qa
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: github.repository == 'dvd2pe/actions-probe' && github.ref == 'refs/heads/public-feed-recursion-test' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    environment: private-ledger-bridge
+    timeout-minutes: 3
+    steps:
+      - name: Fetch exact private staged workflow
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,hashlib,json,os,pathlib,re,urllib.request,urllib.parse
+          try:
+              c=json.loads(os.environ['BRIDGE_CONFIG']);repo,ref,ledger=[c[k] for k in ('repo','ref','ledger')]
+              assert re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ref)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ledger) and not ledger.startswith('/') and '..' not in ledger.split('/') and ledger.endswith('/GVP_STATUS.json')
+              h={'Authorization':'Bearer '+os.environ['BRIDGE_TOKEN'],'Accept':'application/vnd.github+json','User-Agent':'omega-paper-lease-qa'}
+              def api(p):
+                  with urllib.request.urlopen(urllib.request.Request('https://api.github.com/repos/'+repo+p,headers=h),timeout=20) as res:return json.load(res)
+              assert api('')['private'] is True
+              path=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/decentralized-omega-v1/instances/finance/paper-lease-workflow-candidate-v1.yml'
+              x=api('/contents/'+urllib.parse.quote(path,safe='/')+'?ref='+urllib.parse.quote(ref,safe=''))
+              b=base64.b64decode(x['content'])
+              assert x['sha']==hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()=='0c3cba13c14f719108869edc41c1e164deda4da1'
+              d=pathlib.Path(os.environ['RUNNER_TEMP'])/'omega-lease-qa';d.mkdir(mode=0o700);(d/'candidate.yml').write_bytes(b)
+              print('OMEGA_PAPER_LEASE_PIN_VERIFIED')
+          except Exception:raise SystemExit('OMEGA_PAPER_LEASE_INPUT_BLOCKED') from None
+          PY
+      - name: Compile exact worker and exercise lease recovery contract without credentials
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import pathlib,os,re,json,urllib.request,urllib.error,copy,hashlib,types
+          d=pathlib.Path(os.environ['RUNNER_TEMP'])/'omega-lease-qa'
+          lines=(d/'candidate.yml').read_text().splitlines()
+          start=lines.index("          python3 - <<'PY'")+1;end=lines.index('          PY',start)
+          assert all(not l or l.startswith('          ') for l in lines[start:end])
+          source='\n'.join(l[10:] for l in lines[start:end])
+          compile(source,'candidate-worker','exec')
+          code=source.split('# BEGIN OMEGA_PAPER_HOP_LEASE_V1\n')[1].split('# END OMEGA_PAPER_HOP_LEASE_V1')[0]
+          class Stop(BaseException):pass
+          def fail(x):raise Stop(x)
+          root='paper/';omega='finance/';path=omega+'leases/paper-hop-189.json';ledger='status.json'
+          parent='123';state={ledger:('initial',{'poll':{'hostedPaperBatch':{'runId':parent,'hop':188}}})}
+          statuses={}
+          def get(p):
+              if p not in state:raise urllib.error.HTTPError('https://example.invalid',404,'missing',{},None)
+              return copy.deepcopy(state[p])
+          def put(p,q,sha=None):
+              assert (state[p][0] if p in state else None)==sha
+              b=hashlib.sha256(json.dumps(q,sort_keys=True).encode()).hexdigest()[:40]
+              state[p]=(b,copy.deepcopy(q));return b
+          class Response:
+              def __init__(self,x):self.x=x
+              def __enter__(self):return self
+              def __exit__(self,*a):pass
+              def read(self):return json.dumps(self.x).encode()
+          def urlopen(req,timeout):
+              return Response(statuses[req.full_url.rsplit('/',1)[-1]])
+          u=types.SimpleNamespace(error=urllib.error,request=types.SimpleNamespace(Request=urllib.request.Request,urlopen=urlopen))
+          def attempt(rid,recovery=0,par=parent,att='1'):
+              n=dict(os=types.SimpleNamespace(environ={'RECOVERY':str(recovery),'GITHUB_REPOSITORY':'dvd2pe/actions-probe','GH_TOKEN':'test-only'}),re=re,json=json,urllib=u,omega_root=omega,root=root,hop='189',parent=par,rid=rid,attempt=att,authority_blob='a'*40,steering_blob='b'*40,ledger=ledger,get=get,put=put,valid_state=lambda s:True,stopped=lambda s:False,fail=fail)
+              exec(compile(code,'lease-block','exec'),n);return n
+          def rejected(*args,**kwargs):
+              try:attempt(*args,**kwargs)
+              except Stop as e:assert str(e)=='OMEGA_PAPER_LEASE_REJECTED'
+              else:raise AssertionError('unsafe claim accepted')
+          n=attempt('100');n['verify_lease']();n['verify_parent'](state[ledger][1]);assert attempt('100')['lease_blob']==n['lease_blob']
+          rejected('101');rejected('101',att='2')
+          statuses['100']=dict(status='in_progress',conclusion=None,run_attempt=1,head_repository={'full_name':'dvd2pe/actions-probe'},head_branch='public-feed-recursion-test',path='.github/workflows/public-paper-recursion.yml')
+          rejected('101',1)
+          statuses['100'].update(status='completed',conclusion='failure')
+          state[root+'hosted-paper-100-1.json']=('frozen',{'status':'FROZEN'});rejected('101',1)
+          del state[root+'hosted-paper-100-1.json']
+          m=attempt('101',1);m['verify_lease']()
+          try:n['verify_lease']()
+          except AssertionError:pass
+          else:raise AssertionError('stale lease accepted')
+          try:m['verify_parent']({'poll':{'hostedPaperBatch':{'runId':'999','hop':189}}})
+          except AssertionError:pass
+          else:raise AssertionError('advanced parent accepted')
+          rejected('102',1);rejected('102',2,par='999')
+          print('OMEGA_PAPER_LEASE_CANDIDATE_COMPILE_PASS')
+          print('OMEGA_PAPER_LEASE_NEW_CONTRACT_PASS')
+          PY
+      - name: Remove staged candidate
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/omega-lease-qa"
