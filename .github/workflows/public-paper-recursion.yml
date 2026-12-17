@@ -550,6 +550,54 @@ jobs:
           # into a claim of present reliability. Economic certification is separate.
           row['adaptiveAudit']={'protocol':'TECHNICAL_WORST_FIRST_V1','syntheticChecksPassed':checks,'window':window,'task':task,'nextFocus':next_focus(window,forward['status']),'forward':forward,'validPairsInWindow':sum(x['validPairs'] for x in window),'expectedPairsInWindow':3*len(window),'missedInWindow':sum(x['missed'] for x in window),'economicEtaSeconds':None,'economicEtaReason':'NO_CERTIFIED_ECONOMIC_PROGRESS','noPromotion':True}
           print('CVP_ADAPTIVE_AUDIT',focus,'NEXT',row['adaptiveAudit']['nextFocus'],'CHECKS',checks)
+          # Research router: measured benchmark evidence selects a bounded task;
+          # no new workflow dispatch, arbitrary code, permissions or promotion.
+          def route_research(opt,full):
+              if opt.get('schema')!='CVP_OPTUNA_AUDIT_V1' or opt.get('run')!=49956722828 or opt.get('realEUR')!=0:raise ValueError('ROUTER_OPTUNA_IDENTITY')
+              if full.get('schema')!='CVP_EXHAUSTIVE_AUDIT_V1' or full.get('run')!=49957135381 or full.get('realEUR')!=0:raise ValueError('ROUTER_EXHAUSTIVE_IDENTITY')
+              markets={'BTCUSDT','ETHUSDT','SOLUSDT'}
+              a=[x for x in opt['reports'] if x.get('tag')=='OPTUNA_RESULT'];b=full['reports']
+              if len(a)!=6 or {(x['symbol'],x['method']) for x in a}!={(m,k) for m in markets for k in ('random','tpe')} or len(b)!=3 or {x['symbol'] for x in b}!=markets:raise ValueError('ROUTER_COVERAGE')
+              if any(x['trials']!=120 or not 0<=x['qualified']<=x['unique']<=120 or not math.isfinite(x['seconds']) or x['seconds']<=0 for x in a):raise ValueError('ROUTER_TRIALS')
+              if any(x['evaluated']!=4000 or x['unique']!=4000 or not 0<=x['qualified']<=4000 or not math.isfinite(x['seconds']) or x['seconds']<=0 for x in b):raise ValueError('ROUTER_SCREEN')
+              if any(x.get('certified') is not False for x in a+b):raise ValueError('ROUTER_PROMOTION')
+              q=sum(x['qualified'] for x in b)
+              return {'finiteSearchEngine':'EXHAUSTIVE_NUMBA','finiteSearchStatus':'EXHAUSTED_NO_QUALIFIERS' if q==0 else 'EXHAUSTED_EXPLORATORY_ONLY','evaluated':sum(x['evaluated'] for x in b),'qualified':q,'screenSeconds':sum(x['seconds'] for x in b),'nextTask':'COUNTERFACTUAL_COVERAGE_AUDIT','repeatIdenticalSearch':False,'noPromotion':True}
+          def counterfactual_audit(exits):
+              result={'cashMissedPositive':0,'cashAvoidedNegative':0,'cashFlat':0,'activePositive':0,'activeNonpositive':0,'unscored':0,'total':0}
+              for x in exits:
+                  net=x.get('supervisorCounterfactualLowFee')
+                  for o in x['outcomes']:
+                      if o.get('arm')!='supervisor_v4':continue
+                      result['total']+=1
+                      if net is None or not math.isfinite(net) or o['status'] not in ('CASH_CONTROL_ONLY','MODELED_CLOSE'):result['unscored']+=1
+                      elif o['status']=='CASH_CONTROL_ONLY':result['cashMissedPositive' if net>0 else 'cashAvoidedNegative' if net<0 else 'cashFlat']+=1
+                      else:
+                          r=next((v['returnNet'] for v in o.get('feeSensitivity',[]) if v['feePerSide']==.0005),None)
+                          if r is None or not math.isfinite(r):result['unscored']+=1
+                          else:result['activePositive' if r>0 else 'activeNonpositive']+=1
+              assert result['total']==sum(v for k,v in result.items() if k!='total')
+              return result
+          def router_checks():
+              cash={'arm':'supervisor_v4','status':'CASH_CONTROL_ONLY'}
+              close={'arm':'supervisor_v4','status':'MODELED_CLOSE','feeSensitivity':[{'feePerSide':.0005,'returnNet':.001}]}
+              r=counterfactual_audit([{'supervisorCounterfactualLowFee':.001,'outcomes':[cash,close]},{'supervisorCounterfactualLowFee':-.001,'outcomes':[cash]},{'supervisorCounterfactualLowFee':None,'outcomes':[cash]}])
+              assert r['total']==4 and r['cashMissedPositive']==1 and r['cashAvoidedNegative']==1 and r['activePositive']==1 and r['unscored']==1
+              assert counterfactual_audit([])['total']==0
+              return 6
+          router_checked=router_checks()
+          try:
+              os_sha,os_receipt=get(root+'optuna_49956722828.json')
+              ex_sha,ex_receipt=get(root+'exhaustive_49957135381.json')
+              router=route_research(os_receipt,ex_receipt)
+              router.update(status='EVIDENCE_ROUTED',sourceShas=[os_sha,ex_sha])
+          except Exception as e:
+              router={'status':'EVIDENCE_UNAVAILABLE_OR_INVALID','reason':err(e),'nextTask':'COUNTERFACTUAL_COVERAGE_AUDIT','noPromotion':True}
+          router['executedTask']=counterfactual_audit(exits)
+          router['checks']=router_checked
+          router['scope']='overlapping exploratory paper model observations; hypothetical low fee; no independent trades'
+          row['researchRouter']=router
+          print('CVP_RESEARCH_ROUTER',router['status'],router['nextTask'],'OBSERVATIONS',router['executedTask']['total'],flush=True)
           try:
               if len(encode(row))>350000:fail('SETTLEMENT_MANIFEST_OVERSIZE')
               put(p,row,frozen_sha)
@@ -562,6 +610,7 @@ jobs:
                   s['poll']['adaptiveAudit']={'protocol':row['adaptiveAudit']['protocol'],'hop':int(hop),'evidence':p,'lastFocus':focus,'nextFocus':row['adaptiveAudit']['nextFocus'],'validPairsInWindow':row['adaptiveAudit']['validPairsInWindow'],'expectedPairsInWindow':row['adaptiveAudit']['expectedPairsInWindow'],'economicEtaSeconds':None}
                   s['poll']['adaptiveResearch']={'protocol':research_protocol,'hop':int(hop),'evidence':p,'selected':selected_research,'horizonSeconds':horizon,'nextSelectionForSameHorizon':row['adaptiveResearch']['nextSelectionForSameHorizon'],'noPromotion':True}
                   s['poll']['supervisor']={'protocol':sup_protocol,'hop':int(hop),'evidence':p,'planner':'DETERMINISTIC_BOUNDED','selected':sup_selected,'nextForSameHorizon':row['supervisor']['nextForSameHorizon'],'noPromotion':True,'realEUR':0,'extraBudgetEUR':0}
+                  s['poll']['researchRouter']={'hop':int(hop),'evidence':p,'status':router['status'],'nextTask':router['nextTask'],'noPromotion':True,'executedTask':router['executedTask']}
                   s['poll']['lastHeartbeat']=stamp(now())
                   put(ledger,s,sha)
                   break
