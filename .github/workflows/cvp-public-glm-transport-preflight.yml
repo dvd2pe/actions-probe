@@ -1,0 +1,48 @@
+name: CVP public GLM transport preflight
+on:
+  push:
+    branches: [public-feed-recursion-test]
+    paths: ['.github/workflows/cvp-public-glm-transport-preflight.yml']
+permissions:
+  contents: read
+concurrency:
+  group: cvp-public-glm-transport-preflight
+  cancel-in-progress: false
+jobs:
+  public_transport:
+    if: github.repository == 'dvd2pe/actions-probe' && github.ref == 'refs/heads/public-feed-recursion-test' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check public execution and authorized Modal binding without reading usage
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+        run: |
+          python3 - <<'PY'
+          import json,os,sys
+          bound=bool(os.environ.get("MODAL_TOKEN_ID") and os.environ.get("MODAL_TOKEN_SECRET"))
+          print("CVP_PUBLIC_TRANSPORT_RECEIPT",json.dumps({"schema":"CVP_PUBLIC_TRANSPORT_V1","publicCpu":True,"python":sys.version.split()[0],"modalCredentialBindingPresent":bound,"modalAuthenticated":False,"modalCalls":0,"gpuSessions":0,"billingRead":False,"privateSourceRead":False,"productionDispatch":False}),flush=True)
+          PY
+      - name: Qualify existing Modal identity if already bound
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$MODAL_TOKEN_ID" || -z "$MODAL_TOKEN_SECRET" ]]; then
+            echo CVP_MODAL_BINDING_MISSING
+            exit 0
+          fi
+          python3 -m pip install --quiet 'modal==1.7.0' > /dev/null 2>&1 || { echo CVP_MODAL_SDK_UNAVAILABLE; exit 1; }
+          python3 - <<'PY'
+          import modal
+          try:
+              w=modal.Workspace.from_context()
+              w.hydrate()
+              n=w.name() if callable(w.name) else w.name
+              if not isinstance(n,str) or not n: raise ValueError()
+              print("CVP_MODAL_IDENTITY_READ_OK",flush=True)
+          except Exception:
+              raise SystemExit("CVP_MODAL_IDENTITY_READ_FAILED") from None
+          PY
