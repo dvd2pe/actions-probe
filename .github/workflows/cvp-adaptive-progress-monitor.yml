@@ -133,3 +133,5 @@ jobs:
               print('CVP_PRIVATE_FORECAST_UPDATED')
           except Exception:raise SystemExit('CVP_PRIVATE_FORECAST_BLOCKED') from None
           PY
+
+# Verify the completed ONE SHOT batch chain and preserve its immutable proof.
