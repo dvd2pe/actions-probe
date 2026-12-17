@@ -1,0 +1,52 @@
+name: OMEGA Finance authorized Modal transport qualification
+on:
+  push:
+    branches: [public-feed-recursion-test]
+    paths: ['.github/workflows/cvp-omega-finance-transport-qa.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: omega-finance-transport-qualification
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: github.repository == 'dvd2pe/actions-probe' && github.ref == 'refs/heads/public-feed-recursion-test' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    environment: private-ledger-bridge
+    timeout-minutes: 4
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+      CVP_TRUST: ${{ vars.MODAL_OIDC_TRUST_ID || secrets.MODAL_OIDC_TRUST_ID }}
+      CVP_AUDIENCE: ${{ vars.MODAL_OIDC_AUDIENCE }}
+    steps:
+      - name: Check existing explicitly configured identity methods without exposing values
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json,os,subprocess,tempfile,pathlib,urllib.request,urllib.parse
+          e=os.environ.copy()
+          direct=bool(e.get('MODAL_TOKEN_ID') and e.get('MODAL_TOKEN_SECRET'))
+          oidc=bool(e.get('CVP_TRUST') and e.get('CVP_AUDIENCE'))
+          result=dict(schema='OMEGA_AUTHORIZED_MODAL_TRANSPORT_V1',directBindingPresent=direct,oidcTrustAndAudiencePresent=oidc,authenticated=False,gpuStarted=False,privateDataSent=False)
+          if direct or oidc:
+              try:
+                  subprocess.run(['python3','-m','pip','install','-q','modal==1.7.0'],capture_output=True,timeout=80,check=True)
+                  with tempfile.TemporaryDirectory() as tmp:
+                      if not direct:
+                          e.pop('MODAL_TOKEN_ID',None);e.pop('MODAL_TOKEN_SECRET',None)
+                          u=urllib.parse.urlsplit(e['ACTIONS_ID_TOKEN_REQUEST_URL'])
+                          assert u.scheme=='https' and u.hostname and (u.hostname=='actions.githubusercontent.com' or u.hostname.endswith('.actions.githubusercontent.com'))
+                          url=e['ACTIONS_ID_TOKEN_REQUEST_URL']+'&audience='+urllib.parse.quote(e['CVP_AUDIENCE'],safe='')
+                          with urllib.request.urlopen(urllib.request.Request(url,headers={'Authorization':'Bearer '+e['ACTIONS_ID_TOKEN_REQUEST_TOKEN']}),timeout=15) as f:token=json.load(f)['value']
+                          p=pathlib.Path(tmp)/'identity.jwt';p.touch(mode=0o600);p.write_text(token)
+                          e['MODAL_OIDC_TOKEN_FILE']=str(p);e['MODAL_OIDC_TRUST_ID']=e['CVP_TRUST']
+                      p=subprocess.run(['python3','-c',"import modal;w=modal.Workspace.from_context();w.hydrate();assert (w.name() if callable(w.name) else w.name)=='davideit'"],env=e,capture_output=True,timeout=35)
+                      result['authenticated']=p.returncode==0
+                      result['method']='EXISTING_DIRECT_BINDING' if direct else 'EXISTING_OIDC_TRUST'
+              except Exception:result['method']='CONFIGURED_AUTH_FAILED'
+          else:result['method']='NO_AUTHORIZED_BINDING_PRESENT'
+          print('OMEGA_MODAL_TRANSPORT_RECEIPT',json.dumps(result,sort_keys=True))
+          PY
