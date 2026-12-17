@@ -1,0 +1,81 @@
+name: CVP public market feed timing shadow
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/cvp-market-feed-shadow.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: cvp-market-feed-shadow
+  cancel-in-progress: false
+jobs:
+  compare:
+    if: github.repository == 'dvd2pe/actions-probe' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Compare REST versus ticker event timing without trading or private inputs
+        run: |
+          set -euo pipefail
+          python3 -m pip install -q websocket-client==1.8.0
+          python3 - <<'PY'
+          import concurrent.futures as cf,datetime as dt,email.utils,json,math,statistics,threading,time,urllib.request,websocket
+          pairs=('BTC-EUR','ETH-EUR','SOL-EUR')
+          def ms():return time.time_ns()//1000000
+          def event_ms(v):return int(dt.datetime.fromisoformat(v.replace('Z','+00:00')).timestamp()*1000)
+          def valid(q):return all(math.isfinite(x) and x>0 for x in q[:4]) and q[0]<=q[1] and q[4]>0
+          ticks={p:[] for p in pairs};lock=threading.Lock();stop=threading.Event()
+          status={'connected':False,'error':None}
+          def reader():
+              try:
+                  w=websocket.create_connection('wss://ws-feed.exchange.coinbase.com',timeout=3)
+                  status['connected']=True
+                  w.send(json.dumps({'type':'subscribe','product_ids':pairs,'channels':['ticker','heartbeat']}))
+                  try:
+                      while not stop.is_set():
+                          try:x=json.loads(w.recv())
+                          except websocket.WebSocketTimeoutException:continue
+                          t=ms();p=x.get('product_id')
+                          if x.get('type')!='ticker' or p not in ticks:continue
+                          try:
+                              q=(float(x['best_bid']),float(x['best_ask']),float(x['best_bid_size']),float(x['best_ask_size']),int(x['sequence']))
+                              e=event_ms(x['time'])
+                              if valid(q) and abs(t-e)<=1000:
+                                  with lock:
+                                      if not ticks[p] or q[4]>ticks[p][-1][2]:ticks[p].append((t,e,q[4]))
+                          except (KeyError,ValueError,TypeError):continue
+                  finally:w.close()
+              except Exception as e:status['error']=type(e).__name__
+          def rest(p,d):
+              try:
+                  a=ms()
+                  req=urllib.request.Request('https://api.exchange.coinbase.com/products/'+p+'/book?level=1&_cvp_ts='+str(time.time_ns()),headers={'Cache-Control':'no-cache, no-store','Pragma':'no-cache','Accept':'application/json','User-Agent':'public-feed-shadow'})
+                  with urllib.request.urlopen(req,timeout=1.5) as r:
+                      x=json.load(r);b=ms();date=email.utils.parsedate_to_datetime(r.headers['Date']).timestamp()*1000
+                      q=(float(x['bids'][0][0]),float(x['asks'][0][0]),float(x['bids'][0][1]),float(x['asks'][0][1]),int(x['sequence']))
+                      e=event_ms(x['time'])
+                      ok=valid(q) and 0<=b-a<=1500 and d<=a<=b<=d+1500 and abs(b-date)<=3000 and int(r.headers.get('Age','0'))==0 and abs(b-e)<=1000
+                      return (ok,b-d if ok else None)
+              except Exception:return (False,None)
+          thread=threading.Thread(target=reader,daemon=True);thread.start()
+          time.sleep(3)
+          rest_results=[];ws_results=[]
+          try:
+              with cf.ThreadPoolExecutor(max_workers=3) as pool:
+                  for _ in range(12):
+                      d=ms();f=[pool.submit(rest,p,d) for p in pairs]
+                      time.sleep(max(0,(d+1500-ms())/1000))
+                      rest_results.extend(x.result() for x in f)
+                      with lock:
+                          for p in pairs:
+                              v=[r for r in ticks[p] if d<=r[0]<=d+1500 and r[1]>=d and abs(r[0]-r[1])<=1000]
+                              ws_results.append((bool(v),min(r[0]-d for r in v) if v else None))
+                      time.sleep(.5)
+          finally:stop.set();thread.join(timeout=4)
+          def summary(rows):
+              lat=[v for ok,v in rows if ok]
+              return dict(n=len(rows),valid=len(lat),coverage=round(len(lat)/len(rows),6),medianMs=statistics.median(lat) if lat else None)
+          print('CVP_FEED_SHADOW',json.dumps({'rest':summary(rest_results),'ticker':summary(ws_results),'connected':status['connected'],'transportError':status['error'],'scope':'TIMING_ONLY_NOT_FILL_EQUIVALENCE','realEUR':0,'promoted':False},sort_keys=True))
+          assert len(rest_results)==len(ws_results)==36
+          PY
