@@ -1,0 +1,17 @@
+name: CVP GLM finance director CPU boundary
+on:
+  push:
+    branches: [public-feed-recursion-test]
+    paths: ['cvp-finance-director/**', '.github/workflows/public-finance-director-qa.yml']
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate bounded proposal controller (synthetic only)
+        run: python3 cvp-finance-director/director.py
