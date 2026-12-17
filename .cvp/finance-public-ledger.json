@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "scope": "PUBLIC_MARKET_RESEARCH_ONLY",
+  "dataset_sha256": "1b6cafc29db06e48ea8bfc6515d5d89eec65844beb696ce71e5d459804ba57c1",
+  "rows": 17520,
+  "records": [
+    {
+      "family": "range_volume_breakout",
+      "run": "49953957697",
+      "policies": 360,
+      "training_qualified": 0,
+      "validation_qualified": 0,
+      "locked": 0
+    },
+    {
+      "family": "crossmarket_lag",
+      "run": "49954118268",
+      "policies": 360,
+      "training_qualified": 0,
+      "validation_qualified": 0,
+      "locked": 0
+    }
+  ],
+  "certified": 0,
+  "real_orders": 0
+}
