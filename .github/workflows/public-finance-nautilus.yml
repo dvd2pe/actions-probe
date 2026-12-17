@@ -1,0 +1,79 @@
+name: CVP public Nautilus execution qualification
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-finance-nautilus.yml']
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DIGEST: 1b6cafc29db06e48ea8bfc6515d5d89eec65844beb696ce71e5d459804ba57c1
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned execution engine
+        run: |
+          python -m pip install --only-binary=:all: nautilus-trader==1.217.0
+      - name: Verify durable data and replay fixed round trips in simulated spot venue
+        run: |
+          python - <<'PY'
+          import base64,hashlib,io,json,os,subprocess
+          import numpy as np
+          from nautilus_trader.backtest.engine import BacktestEngine
+          from nautilus_trader.config import BacktestEngineConfig,LoggingConfig
+          from nautilus_trader.model.data import Bar,BarType
+          from nautilus_trader.model.enums import AccountType,OmsType,OrderSide,TimeInForce
+          from nautilus_trader.model.identifiers import Venue
+          from nautilus_trader.model.objects import Money
+          from nautilus_trader.test_kit.providers import TestInstrumentProvider
+          from nautilus_trader.trading.strategy import Strategy
+          d=os.environ['DIGEST'];repo='repos/'+os.environ['GITHUB_REPOSITORY']+'/contents/'
+          def read(p):
+              e=json.loads(subprocess.check_output(['gh','api',repo+p+'?ref=lab/public-prediction-controls']))
+              return base64.b64decode(e['content']),e['sha']
+          m,_=read('.cvp/datasets/'+d+'.json');m=json.loads(m);raw,blob=read(m['path'])
+          assert m['scope']=='PUBLIC_MARKET_DATA_ONLY' and m['sha256']==d==hashlib.sha256(raw).hexdigest() and blob==m['git_blob_sha']
+          data=np.load(io.BytesIO(raw),allow_pickle=False)
+          instrument=TestInstrumentProvider.ethusdt_binance()
+          bt=BarType.from_str('ETHUSDT.BINANCE-1-HOUR-LAST-EXTERNAL')
+          a=data['ETHUSDT'][:240];assert a.shape==(240,6) and np.all(np.diff(a[:,0])==3600000)
+          bars=[]
+          for stamp,o,h,l,c,v in a:
+              ts=int(stamp+3600000)*1000000
+              bars.append(Bar(bt,instrument.make_price(o),instrument.make_price(h),instrument.make_price(l),instrument.make_price(c),instrument.make_qty(v),ts,ts))
+          class FixedRoundTrips(Strategy):
+              def __init__(self):
+                  super().__init__()
+                  self.count=0;self.fills=[];self.submitted=[]
+              def on_start(self):self.subscribe_bars(bt)
+              def on_bar(self,bar):
+                  i=self.count;self.count+=1
+                  if i not in (24,48,96,120,168,192):return
+                  side=OrderSide.BUY if i in (24,96,168) else OrderSide.SELL
+                  self.submitted.append((i,int(bar.ts_event),str(side)))
+                  self.submit_order(self.order_factory.market(instrument_id=instrument.id,order_side=side,quantity=instrument.make_qty(.01),time_in_force=TimeInForce.GTC))
+              def on_order_filled(self,event):
+                  self.fills.append(dict(ts=int(event.ts_event),qty=float(event.last_qty),px=float(event.last_px),commission=float(event.commission.as_double())))
+          def run_once():
+              engine=BacktestEngine(config=BacktestEngineConfig(logging=LoggingConfig(log_level='ERROR')))
+              engine.add_venue(venue=Venue('BINANCE'),oms_type=OmsType.NETTING,account_type=AccountType.CASH,starting_balances=[Money.from_str('100 USDT')])
+              engine.add_instrument(instrument);engine.add_data(bars)
+              s=FixedRoundTrips();engine.add_strategy(s);engine.run()
+              assert s.count==len(bars) and len(s.submitted)==len(s.fills)==6,(s.count,s.submitted,s.fills)
+              assert all(x['ts']>=y[1] and abs(x['qty']-.01)<1e-10 and x['px']>0 and x['commission']>=0 for x,y in zip(s.fills,s.submitted))
+              account=engine.cache.account_for_venue(Venue('BINANCE'))
+              balance=float(account.balance_total(instrument.quote_currency).as_double())
+              manual=100.+sum((1 if i%2 else -1)*x['qty']*x['px']-x['commission'] for i,x in enumerate(s.fills))
+              assert abs(balance-manual)<.0001,(balance,manual,s.fills)
+              assert engine.portfolio.is_flat(instrument.id)
+              out=dict(bars=s.count,orders=len(s.submitted),fills=s.fills,manual_balance=manual,simulated_balance=balance,error=abs(balance-manual))
+              engine.dispose();return out
+          x=run_once();y=run_once()
+          assert x==y
+          print('CVP_NAUTILUS_PASS',json.dumps(dict(scope='HISTORICAL_BAR_EXECUTION_ENGINE_ONLY',rows=len(a),repeat_runs=2,round_trips=3,orders=6,accounting_error=x['error'],simulated_balance=x['simulated_balance'],deterministic=True,market_downloads=0,real_orders=0,certified=0)),flush=True)
+          PY
