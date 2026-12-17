@@ -1,0 +1,48 @@
+name: Bounded public synthetic numeric comparison
+on:
+  push:
+    branches: [lab/synthetic-cpu-comparison-20261217]
+    paths: ['.github/workflows/synthetic-cpu-comparison.yml']
+permissions: {}
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare exact integer aggregation implementations and holdout timing
+        run: |
+          python3 - <<'PY'
+          import hashlib,json,os,random,statistics,time
+          def measure(fn, data):
+              ts=[]
+              for _ in range(7):
+                  t=time.perf_counter_ns()
+                  result=fn(data)
+                  ts.append(time.perf_counter_ns()-t)
+              return result,statistics.median(ts)
+          def a(data):
+              return sum(x*x for x in data)
+          def b(data):
+              return sum(map(lambda x:x*x,data))
+          def oracle(data):
+              counts={}
+              for x in data: counts[x]=counts.get(x,0)+1
+              return sum(k*k*v for k,v in counts.items())
+          observations=[]
+          for i in range(12):
+              rng=random.Random(9200+i)
+              n=10000+2000*i
+              data=[rng.randrange(-999,1000) for _ in range(n)]
+              aa,ta=measure(a,data)
+              bb,tb=measure(b,data)
+              assert aa==bb==oracle(data)
+              pred=None
+              if i>=4:
+                  pred=statistics.median(x['a_ns']/x['n'] for x in observations)*n
+              observations.append(dict(case=i,n=n,a_ns=ta,b_ns=tb,exact=True,predicted_a_ns=pred,absolute_percentage_error=(abs(pred-ta)/ta*100 if pred is not None else None),digest=hashlib.sha256(json.dumps(data).encode()).hexdigest()))
+          assert len({x['digest'] for x in observations})==12
+          t_a=sum(x['a_ns'] for x in observations)
+          t_b=sum(x['b_ns'] for x in observations)
+          result=dict(scope='PUBLIC_SYNTHETIC_INTEGER_QA_ONLY',cpu=os.cpu_count(),cases=observations,comparison_winner='generator' if t_a<t_b else 'map',speed_ratio=max(t_a,t_b)/min(t_a,t_b),holdout_mape=statistics.mean(x['absolute_percentage_error'] for x in observations if x['absolute_percentage_error'] is not None),qa_pass=12,model_calls=0,gpu_sessions=0,production_cycles=0,persistent_service=False,scientific_validation=False)
+          print('SYNTHETIC_COMPARISON_RECEIPT '+json.dumps(result,sort_keys=True),flush=True)
+          PY
