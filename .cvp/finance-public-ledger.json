@@ -19,6 +19,14 @@
       "training_qualified": 0,
       "validation_qualified": 0,
       "locked": 0
+    },
+    {
+      "family": "calendar_volatility_asymmetric_exit_v1",
+      "run": "49954589650",
+      "policies": 864,
+      "training_qualified": 0,
+      "validation_qualified": 0,
+      "locked": 0
     }
   ],
   "certified": 0,
