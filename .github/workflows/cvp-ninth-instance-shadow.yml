@@ -1,0 +1,164 @@
+name: CVP ninth instance isolated shadow QA
+on:
+  push:
+    branches: [public-feed-recursion-test]
+    paths: ['.github/workflows/cvp-ninth-instance-shadow.yml']
+permissions:
+  contents: read
+jobs:
+  supervise:
+    if: github.repository == 'dvd2pe/actions-probe' && github.ref == 'refs/heads/public-feed-recursion-test' && github.run_attempt == 1
+    concurrency:
+      group: cvp-decentralized-shadow-games-3d
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: private-ledger-bridge
+    env:
+      CVP_PROJECT: games-3d
+    steps:
+      - name: Fetch pinned private migration inputs or this instance checkpoint
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,hashlib,json,os,pathlib,re,urllib.request,urllib.parse,urllib.error,time
+          try:
+              token=os.environ['BRIDGE_TOKEN'];cfg=json.loads(os.environ['BRIDGE_CONFIG'])
+              repo,ref,ledger=[cfg[k] for k in ('repo','ref','ledger')]
+              assert re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ref)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ledger) and not ledger.startswith('/') and '..' not in ledger.split('/') and ledger.endswith('/GVP_STATUS.json')
+              def api(p,body=None):
+                  req=urllib.request.Request('https://api.github.com/repos/'+repo+p,method='PUT' if body else 'GET',data=json.dumps(body).encode() if body else None,headers={'Authorization':'Bearer '+token,'Accept':'application/vnd.github+json','User-Agent':'cvp-private-instance'})
+                  with urllib.request.urlopen(req,timeout=25) as f:return json.load(f)
+              assert api('').get('private') is True
+              root=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/decentralized-omega-v1/'
+              def path(p):return '/contents/'+urllib.parse.quote(root+p,safe='/')
+              def read(p,optional=False):
+                  try:q=api(path(p)+'?ref='+urllib.parse.quote(ref,safe=''))
+                  except urllib.error.HTTPError as e:
+                      if optional and e.code==404:return None,None
+                      raise
+                  raw=base64.b64decode(q['content'])
+                  assert q['sha']==hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
+                  return raw,q['sha']
+              def create(p,raw):
+                  body={'message':'[skip ci] private instance steering bootstrap','branch':ref,'content':base64.b64encode(raw).decode()}
+                  for i in range(6):
+                      old,blob=read(p,True)
+                      if old is not None:return old,blob
+                      try:api(path(p),body);return read(p)
+                      except urllib.error.HTTPError as e:
+                          if e.code not in (409,422):raise
+                          time.sleep(.5*(i+1))
+                  raise RuntimeError('INSTANCE_CREATE_CONFLICT')
+              k=os.environ['CVP_PROJECT'];assert k == 'games-3d'
+              code,cs=read('decentralized_supervisor.py');assert cs=='a793b8a943e2439561572f6cc09f9141662caaa9'
+              raw,bs=read('instances/'+k+'/ledger.json',True)
+              steering,ss=read('instances/'+k+'/steering.json',True)
+              d=pathlib.Path(os.environ['RUNNER_TEMP'])/'cvp-instance';d.mkdir(mode=0o700)
+              (d/'decentralized_supervisor.py').write_bytes(code)
+              if raw is None:
+                  pack,ps=read('instances/'+k+'/seed.json');assert ps=='bfa9295060a6bab044d39c69fd71d6eab5708594'
+                  v=json.loads(pack);assert v['steering']['project']==k and v['steering']['paused'] is False
+                  assert v['projectState']['state']=='HOLD' and v['projectState']['excluded']==['gta-vice-city'] and v['projectState']['productionAuthorityVerified'] is False
+                  assert len(v['projectState']['portfolio'])==19 and 'gta-vice-city' not in v['projectState']['portfolio']
+                  assert ss=='c6c3c42599371ed4a968a2aa91e5919e4ed219e8'
+                  (d/'seed.json').write_text(json.dumps(v))
+                  if steering is None:
+                      steering,ss=create('instances/'+k+'/steering.json',json.dumps(v['steering'],sort_keys=True).encode())
+              else:
+                  assert steering is not None
+                  (d/'before.json').write_bytes(raw)
+              assert ss and json.loads(steering)['project']==k
+              (d/'steering.json').write_bytes(steering)
+              (d/'blobs.json').write_text(json.dumps({'before':bs,'steering':ss}))
+              print('CVP_INSTANCE_PRIVATE_INPUT_VERIFIED')
+          except Exception:raise SystemExit('CVP_INSTANCE_INPUT_BLOCKED') from None
+          PY
+      - name: Execute individual operational or evolutionary decision without credentials
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os,pathlib,subprocess
+          d=pathlib.Path(os.environ['RUNNER_TEMP'])/'cvp-instance'
+          env={'PATH':os.environ['PATH'],'HOME':str(d),'PYTHONNOUSERSITE':'1'}
+          script="""
+          import json,pathlib;from decentralized_supervisor import seed,tick,validate
+          p=pathlib.Path('.')
+          if not (p/'before.json').exists():
+              q=json.loads((p/'seed.json').read_text());s=seed(q['steering']['project'],q['projectState'],q['source'],q['steering'],q['owner']);(p/'before.json').write_text(json.dumps(s,sort_keys=True))
+          s=validate(json.loads((p/'before.json').read_text()));c=json.loads((p/'steering.json').read_text());n,r=tick(s,c)
+          (p/'after.json').write_text(json.dumps(n,sort_keys=True,allow_nan=False));(p/'receipt.json').write_text(json.dumps(r,sort_keys=True,allow_nan=False))
+          """
+          import textwrap
+          script=textwrap.dedent(script)
+          for cmd in (['python3','-I','decentralized_supervisor.py'],['python3','-I','-c',"import sys;sys.path.insert(0,'.');"+script]):
+              x=subprocess.run(cmd,cwd=d,env=env,capture_output=True,timeout=25)
+              if x.returncode:raise SystemExit('CVP_INSTANCE_EXECUTION_BLOCKED')
+          print('CVP_INSTANCE_CONTROLLER_AND_TESTS_PASS')
+          PY
+      - name: Replay decision in clean process, then persist scoped private checkpoint
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,hashlib,json,os,pathlib,re,subprocess,urllib.request,urllib.parse,urllib.error,time
+          try:
+              d=pathlib.Path(os.environ['RUNNER_TEMP'])/'cvp-instance'
+              env={'PATH':os.environ['PATH'],'HOME':str(d),'PYTHONNOUSERSITE':'1'}
+              cmd="import sys;sys.path.insert(0,'.');import json;from decentralized_supervisor import audit;load=lambda p:json.load(open(p+'.json'));assert audit(load('before'),load('steering'),load('after'),load('receipt'))"
+              assert subprocess.run(['python3','-I','-c',cmd],cwd=d,env=env,capture_output=True,timeout=25).returncode==0
+              c=json.loads(os.environ['BRIDGE_CONFIG']);repo,ref,ledger=[c[k] for k in ('repo','ref','ledger')]
+              k=os.environ['CVP_PROJECT'];assert k == 'games-3d'
+              root=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/decentralized-omega-v1/instances/'+k+'/'
+              h={'Authorization':'Bearer '+os.environ['BRIDGE_TOKEN'],'Accept':'application/vnd.github+json','User-Agent':'cvp-private-instance'}
+              def api(p,body=None):
+                  req=urllib.request.Request('https://api.github.com/repos/'+repo+p,method='PUT' if body else 'GET',data=json.dumps(body).encode() if body else None,headers=h)
+                  with urllib.request.urlopen(req,timeout=25) as f:return json.load(f)
+              assert api('').get('private') is True
+              def path(p):return '/contents/'+urllib.parse.quote(root+p,safe='/')
+              def read(p,optional=False):
+                  try:q=api(path(p)+'?ref='+urllib.parse.quote(ref,safe=''))
+                  except urllib.error.HTTPError as e:
+                      if optional and e.code==404:return None,None
+                      raise
+                  raw=base64.b64decode(q['content']);assert q['sha']==hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
+                  return raw,q['sha']
+              def put(p,raw,sha=None):
+                  body={'message':'[skip ci] scoped private instance checkpoint','branch':ref,'content':base64.b64encode(raw).decode()}
+                  if sha:body['sha']=sha
+                  for i in range(6):
+                      actual,blob=read(p,True)
+                      if actual==raw:return blob
+                      assert blob==sha,'INSTANCE_CHANGED_NO_OVERWRITE'
+                      assert read('steering.json')[1]==bs['steering'],'STEERING_CHANGED_NO_OVERWRITE'
+                      try:
+                          api(path(p),body)
+                          actual,blob=read(p);assert actual==raw
+                          return blob
+                      except urllib.error.HTTPError as e:
+                          if e.code not in (409,422):raise
+                          time.sleep(.5*(i+1))
+                  raise RuntimeError('INSTANCE_WRITE_CONFLICT')
+              bs=json.loads((d/'blobs.json').read_text())
+              before=json.loads((d/'before.json').read_text());after=json.loads((d/'after.json').read_text());receipt=json.loads((d/'receipt.json').read_text())
+              assert before['project']==after['project']==receipt['project']==k and after['mode']=='SHADOW_NO_DISPATCH' and not receipt['dispatch'] and not receipt['productive']
+              current,cs=read('ledger.json',True)
+              assert cs==bs['before'] and read('steering.json')[1]==bs['steering']
+              if current is None or json.loads(current)!=after:
+                  blob=put('ledger.json',(d/'after.json').read_bytes(),cs)
+              else:blob=cs
+              q=dict(schema='CVP_DECENTRALIZED_SHADOW_AUDIT_V1',project=k,run=os.environ['GITHUB_RUN_ID'],commit=os.environ['GITHUB_SHA'],beforeBlob=cs,checkpointBlob=blob,steeringBlob=bs['steering'],generation=after['generation'],scope='PRIVATE_SHADOW_DECISION_REPLAY_NOT_PRODUCTION',replayEqual=True,receipt=receipt,certified=False,productiveCycles=0,realEUR=0)
+              put('audit-'+q['run']+'.json',json.dumps(q,sort_keys=True,allow_nan=False).encode())
+              print('CVP_INSTANCE_PRIVATE_SHADOW_CHECKPOINT_VERIFIED')
+          except Exception:raise SystemExit('CVP_INSTANCE_PERSIST_BLOCKED') from None
+          PY
+      - name: Remove private temporary inputs
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/cvp-instance"
