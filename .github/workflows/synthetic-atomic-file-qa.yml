@@ -1,0 +1,58 @@
+name: Bounded public atomic file recovery QA
+on:
+  push:
+    branches: [lab/synthetic-cpu-comparison-20261217]
+    paths: ['.github/workflows/synthetic-atomic-file-qa.yml']
+permissions: {}
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Verify atomic publication survives an actual interrupted writer
+        run: |
+          python3 - <<'PY'
+          import hashlib,json,os,pathlib,subprocess,sys,tempfile,time
+          writer = '''
+          import json,os,pathlib,sys,time
+          p=pathlib.Path(sys.argv[1])
+          n=int(sys.argv[2])
+          tmp=p.with_suffix(".pending")
+          with tmp.open("w") as f:
+              json.dump({"generation":n,"values":[n,n+1,n+2]},f)
+              f.flush()
+              os.fsync(f.fileno())
+          print("STAGED",flush=True)
+          if sys.argv[3]=="interrupt":
+              time.sleep(20)
+          os.replace(tmp,p)
+          print("PUBLISHED",flush=True)
+          '''
+          with tempfile.TemporaryDirectory() as d:
+              p=pathlib.Path(d)/"synthetic.json"
+              def invoke(n,mode):
+                  return subprocess.Popen([sys.executable,"-c",writer,str(p),str(n),mode],stdout=subprocess.PIPE,text=True)
+              def digest():
+                  return hashlib.sha256(p.read_bytes()).hexdigest()
+              q=invoke(1,"normal")
+              assert q.communicate(timeout=5)[0].splitlines()==["STAGED","PUBLISHED"] and q.returncode==0
+              before=digest()
+              q=invoke(2,"interrupt")
+              assert q.stdout.readline().strip()=="STAGED"
+              start=time.perf_counter()
+              q.kill()
+              q.communicate(timeout=5)
+              assert q.returncode!=0 and digest()==before
+              assert json.loads(p.read_text())=={"generation":1,"values":[1,2,3]}
+              abandoned=p.with_suffix(".pending")
+              assert abandoned.exists()
+              abandoned.unlink()
+              q=invoke(2,"normal")
+              assert q.communicate(timeout=5)[0].splitlines()==["STAGED","PUBLISHED"] and q.returncode==0
+              elapsed=time.perf_counter()-start
+              assert digest()!=before and not abandoned.exists()
+              # Independent reader process verifies committed synthetic data.
+              reader="import json,sys; q=json.load(open(sys.argv[1])); assert q=={'generation':2,'values':[2,3,4]}"
+              subprocess.run([sys.executable,"-c",reader,str(p)],check=True,timeout=5)
+              print("SYNTHETIC_ATOMIC_QA "+json.dumps(dict(scope="GENERIC_SYNTHETIC_FILE_QA_ONLY",interrupted_writer=True,prior_file_preserved=True,abandoned_stage_removed=True,fresh_writer_pass=True,independent_reader_pass=True,elapsed_seconds=elapsed,production_cycles=0,model_calls=0,gpu_sessions=0,persistent_service=False,scientific_validation=False)),flush=True)
+          PY
