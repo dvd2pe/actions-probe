@@ -1,0 +1,218 @@
+name: CVP finance adaptive successor pilot
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-finance-adaptive-successor.yml']
+  workflow_dispatch:
+    inputs:
+      hop:
+        description: Bounded successor generation
+        required: true
+        default: '2'
+      parent:
+        description: Verified predecessor run ID
+        required: true
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: cvp-finance-adaptive-successor
+  cancel-in-progress: false
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      HOP: ${{ inputs.hop || '1' }}
+      PARENT: ${{ inputs.parent || '49953435328' }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify predecessor and bounded scope
+        run: |
+          set -euo pipefail
+          [[ "$HOP" == 1 || "$HOP" == 2 ]]
+          [[ "$PARENT" =~ ^[0-9]+$ ]]
+          if [[ "$HOP" == 1 ]]; then
+            [[ "$PARENT" == 49953435328 ]]
+            expected=".github/workflows/public-finance-supervisor.yml"
+          else
+            expected=".github/workflows/public-finance-adaptive-successor.yml"
+          fi
+          for i in $(seq 1 20); do
+            result=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PARENT" --jq '[.path,.head_branch,.status,.conclusion] | join("|")')
+            if [[ "$result" == "$expected|lab/public-prediction-controls|completed|success" ]]; then break; fi
+            sleep 3
+          done
+          [[ "$result" == "$expected|lab/public-prediction-controls|completed|success" ]]
+          mkdir -p /tmp/cvp
+          echo "CVP_PARENT_VERIFIED hop=$HOP parent=$PARENT"
+      - uses: actions/download-artifact@v4
+        if: env.HOP == '1'
+        with:
+          name: cvp-qualification
+          run-id: ${{ env.PARENT }}
+          github-token: ${{ github.token }}
+          path: /tmp/previous-q
+      - uses: actions/download-artifact@v4
+        if: env.HOP == '1'
+        with:
+          name: cvp-research
+          run-id: ${{ env.PARENT }}
+          github-token: ${{ github.token }}
+          path: /tmp/previous-r
+      - uses: actions/download-artifact@v4
+        if: env.HOP == '2'
+        with:
+          name: cvp-adaptive-state
+          run-id: ${{ env.PARENT }}
+          github-token: ${{ github.token }}
+          path: /tmp/cvp
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --only-binary=:all: numpy==2.2.6
+      - name: Acquire once or reuse verified history; select a distinct research family
+        run: |
+          python - <<'PY'
+          import calendar,csv,datetime,hashlib,io,itertools,json,os,urllib.request,zipfile
+          import numpy as np
+          from pathlib import Path
+          root=Path('/tmp/cvp');hop=int(os.environ['HOP']);parent=os.environ['PARENT'];run=os.environ['GITHUB_RUN_ID']
+          def sha(p):return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+          if hop==1:
+              q=json.load(open('/tmp/previous-q/qualification.json'));r=json.load(open('/tmp/previous-r/research.json'))
+              assert q['run']==r['run']==parent and q['checks']==18 and q['max_abs_error']<1e-7
+              assert q['dataset_sha256']==r['source_sha256']==sha('/tmp/previous-q/history.npz')
+              assert r['certified']==r['real_orders']==0 and r['next']=='HOLD_INSUFFICIENT_INDEPENDENT_HISTORY'
+              assert len(r['reports'])==2 and all(x['training_pass']==0 for x in r['reports'])
+              # Fixed 12 complete months, never shift the archive dates on retry.
+              histories={}
+              for symbol in ('BTCUSDT','ETHUSDT'):
+                  parts=[]
+                  for k in range(12):
+                      y,m=divmod(2025*12+11+k,12);m+=1
+                      month=f'{y:04d}-{m:02d}';fn=f'{symbol}-1h-{month}'
+                      url=f'https://data.binance.vision/data/spot/monthly/klines/{symbol}/1h/{fn}.zip'
+                      def get(u):
+                          with urllib.request.urlopen(u,timeout=45) as f:return f.read(64*1024*1024+1)
+                      raw=get(url);assert len(raw)<64*1024*1024
+                      assert hashlib.sha256(raw).hexdigest()==get(url+'.CHECKSUM').decode().split()[0].lower()
+                      with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                          rows=[]
+                          for x in csv.reader(io.TextIOWrapper(z.open(z.namelist()[0]))):
+                              if not x or not x[0].isdigit():continue
+                              stamp=int(x[0]);stamp=stamp//1000 if stamp>10**14 else stamp
+                              rows.append((stamp,*map(float,x[1:6])))
+                      a=np.asarray(rows);assert len(a)==calendar.monthrange(y,m)[1]*24
+                      assert np.isfinite(a).all() and np.all(a[:,1:5]>0) and np.all(a[:,5]>=0)
+                      assert np.all(a[:,3]<=np.minimum(a[:,1],a[:,4])) and np.all(a[:,2]>=np.maximum(a[:,1],a[:,4]))
+                      parts.append(a)
+                  a=np.concatenate(parts);assert np.all(np.diff(a[:,0])==3600000);histories[symbol]=a
+              assert np.array_equal(histories['BTCUSDT'][:,0],histories['ETHUSDT'][:,0])
+              np.savez_compressed(root/'history.npz',**histories)
+              family='range_volume_breakout';previous=[]
+          else:
+              r=json.load(open(root/'state.json'))
+              assert r['run']==parent and r['hop']==1 and r['scope']=='PAPER_RESEARCH_ONLY'
+              assert r['dataset_sha256']==sha(root/'history.npz') and r['certified']==r['real_orders']==0
+              assert r['next']=='TEST_CROSSMARKET_LAG' and r['family']=='range_volume_breakout'
+              assert len(r['reports'])==2 and all(x['training_pass']==0 for x in r['reports'])
+              family='crossmarket_lag';previous=[r['family']]
+          digest=sha(root/'history.npz');data=np.load(root/'history.npz',allow_pickle=False)
+          print('CVP_ADAPTIVE_DECISION',json.dumps(dict(hop=hop,parent=parent,action=family,previous=previous,dataset_sha256=digest,rows=sum(len(data[x]) for x in data.files),redownload=hop==1,planner='DETERMINISTIC_ALLOWLIST',glm=False)),flush=True)
+          def metric(rs):
+              x=np.asarray(rs);n=len(x);eq=np.r_[1.,np.cumprod(1+x)];g=float(x[x>0].sum());l=float(-x[x<0].sum())
+              return dict(n=n,win=float(np.mean(x>0)) if n else None,net=float(eq[-1]-1),dd=float(np.max(1-eq/np.maximum.accumulate(eq))),pf=g/l if l else None)
+          def good(m,minimum):
+              return m['n']>=minimum and m['win']>=.75 and m['net']>0 and m['dd']<=.10 and (m['pf'] is None or m['pf']>=1.2)
+          def replay(a,idx,lo,hi,hold,cost):
+              out=[];last=-1
+              for i in idx:
+                  e=i+2;j=e+hold
+                  if e<lo or e<=last:continue
+                  if j>=hi:break
+                  out.append(a[j,1]/a[e,1]*(1-cost/2)/(1+cost/2)-1);last=j
+              return metric(out)
+          reports=[]
+          for symbol in data.files:
+              a=data[symbol];b=data['ETHUSDT' if symbol=='BTCUSDT' else 'BTCUSDT'];n=len(a);t=int(.45*n);u=int(.65*n)
+              tested=0;selected=[];trainpass=0
+              for k,threshold,extra,hold in itertools.product((6,12,24,48),(.002,.005,.01),(.8,1.2,1.8),(1,3,6,12,24)):
+                  sig=[]
+                  for i in range(k,n-2):
+                      if hop==1:
+                          breakout=a[i,4]/np.max(a[i-k:i,2])-1
+                          active=a[i,5]>=extra*np.mean(a[i-k:i,5])
+                          ok=breakout>=threshold and active
+                      else:
+                          own=a[i,4]/a[i-k,4]-1;other=b[i,4]/b[i-k,4]-1
+                          ok=other>=threshold and own>=0 and other-own>=extra*threshold
+                      if ok:sig.append(i)
+                  tested+=1
+                  tr=replay(a,sig,0,t,hold,.0039)
+                  if not good(tr,50):continue
+                  trainpass+=1;va=replay(a,sig,t,u,hold,.0039)
+                  if good(va,20):selected.append((va['net'],(k,threshold,extra,hold),sig,tr,va))
+              locked=[]
+              # Do not let final holdout influence research succession.
+              if selected:
+                  _,p,ix,tr,va=max(selected,key=lambda x:x[0])
+                  locked.append(dict(policy=p,train=tr,validation=va,test=replay(a,ix,u,n,p[-1],.0024),stress=replay(a,ix,u,n,p[-1],.0039)))
+              reports.append(dict(symbol=symbol,policies=tested,training_pass=trainpass,validation_pass=len(selected),locked=locked))
+          next_action='TEST_CROSSMARKET_LAG' if hop==1 and all(r['training_pass']==0 for r in reports) else 'HOLD_INDEPENDENT_REVIEW'
+          state=dict(scope='PAPER_RESEARCH_ONLY',run=run,parent=parent,hop=hop,family=family,dataset_sha256=digest,reports=reports,next=next_action,certified=0,real_orders=0)
+          (root/'state.json').write_text(json.dumps(state,allow_nan=False))
+          print('CVP_ADAPTIVE_RESULT',json.dumps(state,allow_nan=False),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cvp-adaptive-state
+          path: /tmp/cvp/
+          retention-days: 7
+          if-no-files-found: error
+  verify:
+    needs: research
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      next: ${{ steps.audit.outputs.next }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cvp-adaptive-state
+          path: /tmp/cvp
+      - id: audit
+        name: Independently verify scope and receipt before dispatch
+        env:
+          HOP: ${{ inputs.hop || '1' }}
+          PARENT: ${{ inputs.parent || '49953435328' }}
+        run: |
+          python3 - <<'PY'
+          import json,hashlib,os
+          r=json.load(open('/tmp/cvp/state.json'))
+          assert r['run']==os.environ['GITHUB_RUN_ID'] and r['parent']==os.environ['PARENT'] and r['hop']==int(os.environ['HOP'])
+          assert r['dataset_sha256']==hashlib.sha256(open('/tmp/cvp/history.npz','rb').read()).hexdigest()
+          assert r['scope']=='PAPER_RESEARCH_ONLY' and r['certified']==r['real_orders']==0
+          assert len(r['reports'])==2 and {x['symbol'] for x in r['reports']}=={'BTCUSDT','ETHUSDT'}
+          assert all(x['policies']==180 and 0<=x['validation_pass']<=x['training_pass']<=180 for x in r['reports'])
+          expected='TEST_CROSSMARKET_LAG' if r['hop']==1 and all(x['training_pass']==0 for x in r['reports']) else 'HOLD_INDEPENDENT_REVIEW'
+          assert r['next']==expected
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('next='+expected+'\n')
+          print('CVP_ADAPTIVE_QA_PASS',json.dumps(dict(hop=r['hop'],next=expected,policies=360,certified=0)),flush=True)
+          PY
+  successor:
+    needs: verify
+    if: needs.verify.outputs.next == 'TEST_CROSSMARKET_LAG' && github.event_name == 'push'
+    permissions:
+      contents: read
+      actions: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Dispatch exactly one authorized successor
+        run: |
+          set -euo pipefail
+          gh workflow run public-finance-adaptive-successor.yml --repo "$GITHUB_REPOSITORY" --ref lab/public-prediction-controls -f hop=2 -f parent="$GITHUB_RUN_ID"
+          echo "CVP_ADAPTIVE_SUCCESSOR_DISPATCHED parent=$GITHUB_RUN_ID hop=2"
