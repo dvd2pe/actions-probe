@@ -36,7 +36,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import base64,hashlib,json,os,pathlib,re,urllib.request,urllib.parse,urllib.error
+          import base64,hashlib,json,os,pathlib,re,urllib.request,urllib.parse,urllib.error,time
           try:
               token=os.environ['BRIDGE_TOKEN'];cfg=json.loads(os.environ['BRIDGE_CONFIG'])
               repo,ref,ledger=[cfg[k] for k in ('repo','ref','ledger')]
@@ -58,10 +58,15 @@ jobs:
                   assert q['sha']==hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
                   return raw,q['sha']
               def create(p,raw):
-                  try:api(path(p),{'message':'[skip ci] private instance steering bootstrap','branch':ref,'content':base64.b64encode(raw).decode()})
-                  except urllib.error.HTTPError as e:
-                      if e.code not in (409,422):raise
-                  return read(p)
+                  body={'message':'[skip ci] private instance steering bootstrap','branch':ref,'content':base64.b64encode(raw).decode()}
+                  for i in range(6):
+                      old,blob=read(p,True)
+                      if old is not None:return old,blob
+                      try:api(path(p),body);return read(p)
+                      except urllib.error.HTTPError as e:
+                          if e.code not in (409,422):raise
+                          time.sleep(.5*(i+1))
+                  raise RuntimeError('INSTANCE_CREATE_CONFLICT')
               k=os.environ['CVP_PROJECT'];assert k in ('duolinguo','finance','games','gta','packaging','voice','supervisor-development')
               code,cs=read('decentralized_supervisor.py');assert cs=='a793b8a943e2439561572f6cc09f9141662caaa9'
               raw,bs=read('instances/'+k+'/ledger.json',True)
@@ -112,7 +117,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import base64,hashlib,json,os,pathlib,re,subprocess,urllib.request,urllib.parse,urllib.error
+          import base64,hashlib,json,os,pathlib,re,subprocess,urllib.request,urllib.parse,urllib.error,time
           try:
               d=pathlib.Path(os.environ['RUNNER_TEMP'])/'cvp-instance'
               env={'PATH':os.environ['PATH'],'HOME':str(d),'PYTHONNOUSERSITE':'1'}
@@ -137,9 +142,19 @@ jobs:
               def put(p,raw,sha=None):
                   body={'message':'[skip ci] scoped private instance checkpoint','branch':ref,'content':base64.b64encode(raw).decode()}
                   if sha:body['sha']=sha
-                  api(path(p),body)
-                  actual,blob=read(p);assert actual==raw
-                  return blob
+                  for i in range(6):
+                      actual,blob=read(p,True)
+                      if actual==raw:return blob
+                      assert blob==sha,'INSTANCE_CHANGED_NO_OVERWRITE'
+                      assert read('steering.json')[1]==bs['steering'],'STEERING_CHANGED_NO_OVERWRITE'
+                      try:
+                          api(path(p),body)
+                          actual,blob=read(p);assert actual==raw
+                          return blob
+                      except urllib.error.HTTPError as e:
+                          if e.code not in (409,422):raise
+                          time.sleep(.5*(i+1))
+                  raise RuntimeError('INSTANCE_WRITE_CONFLICT')
               bs=json.loads((d/'blobs.json').read_text())
               before=json.loads((d/'before.json').read_text());after=json.loads((d/'after.json').read_text());receipt=json.loads((d/'receipt.json').read_text())
               assert before['project']==after['project']==receipt['project']==k and after['mode']=='SHADOW_NO_DISPATCH' and not receipt['dispatch'] and not receipt['productive']
