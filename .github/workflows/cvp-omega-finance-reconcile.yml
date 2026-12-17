@@ -66,7 +66,7 @@ jobs:
                   return x['sha'],r
               def load(p,optional=False):
                   sha,r=raw(p,optional);return sha,json.loads(r) if r is not None else None
-              for path,name,expected in [(omega+'decentralized_supervisor.py','decentralized_supervisor.py','a793b8a943e2439561572f6cc09f9141662caaa9'),(inst+'finance_reconciler_v5.py','finance_reconciler.py','91570e05183bc2089193fcf4cf22376294bf99a8'),(inst+'wallclock_diagnostics_v1.py','wallclock_diagnostics.py','88b03727cc5e4f84fa2ff818d77620ebc94f2951'),(inst+'timing_tournament_v1.py','timing_tournament.py','078b36c0abf4f241a70818d970eddb5fac7358ed'),(inst+'finance_decision_v1.py','finance_decision.py','4b582ff5cc73044d0f417067f7d7b580d4913466')]:
+              for path,name,expected in [(omega+'decentralized_supervisor.py','decentralized_supervisor.py','a793b8a943e2439561572f6cc09f9141662caaa9'),(inst+'finance_reconciler_v6.py','finance_reconciler.py','726dcbf86eae266d957101644283eab15902cd2a'),(inst+'wallclock_diagnostics_v1.py','wallclock_diagnostics.py','88b03727cc5e4f84fa2ff818d77620ebc94f2951'),(inst+'timing_tournament_v1.py','timing_tournament.py','078b36c0abf4f241a70818d970eddb5fac7358ed'),(inst+'finance_decision_v1.py','finance_decision.py','4b582ff5cc73044d0f417067f7d7b580d4913466')]:
                   sha,r=raw(path);assert sha==expected;(d/name).write_bytes(r)
               sh,shadow=load(inst+'ledger.json');st,steering=load(inst+'steering.json');old,prior=load(inst+'operational-ledger.json',True)
               mb,market=load(ledger);rb,research=load(relay+'renewal-state.json');pb,proof=load(relay+'one-shot-ten-batch-proof.json')
@@ -134,7 +134,18 @@ jobs:
                   assert run['status']=='completed' and run['conclusion']=='success' and run['run_attempt']==1
                   assert run['head_repository']['full_name']==pub and run['head_branch']=='public-feed-recursion-test' and run['path']=='.github/workflows/public-paper-recursion.yml'
                   completed_times[rid]=dict(created=run['created_at'],completed=run['updated_at'])
-              data=dict(shadow=shadow,steering=steering,prior=prior,market=market,research=research,proof=proof,chain=chain,priority=priority,now=dt.datetime.now(dt.timezone.utc).isoformat(),newDecisionInputs=decision_inputs,completionTimes=completed_times)
+              fresh_audit_blob,fresh_audit=load(inst+'research/fresh-intraday-202612-audit.json')
+              assert fresh_audit['run']=='50074626158'
+              fresh_receipt_blob,fresh_receipt=load(inst+'research/fresh-intraday-'+fresh_audit['run']+'.json')
+              assert fresh_audit_blob=='289a1b8464d87031b35f23b43fe37eb9c6e76810' and fresh_receipt_blob=='5fe68d5b64caba20dabc9dd6317370d311db1cf5'
+              fresh_run=api(pub,'/actions/runs/'+fresh_audit['run'],gh)
+              assert fresh_run['status']=='completed' and fresh_run['conclusion']=='success' and fresh_run['run_attempt']==1
+              assert fresh_run['head_repository']['full_name']==pub and fresh_run['head_branch']=='public-feed-recursion-test' and fresh_run['path']=='.github/workflows/cvp-omega-finance-fresh-intraday.yml'
+              assert fresh_run['head_sha']=='c2f878ada0720946519a3ec99193fcc44378cb6c'
+              fj=api(pub,'/actions/runs/'+fresh_audit['run']+'/jobs',gh)['jobs']
+              assert all(any(j['name']==n and j['conclusion']=='success' for j in fj) for n in ('screen','audit'))
+              fresh=dict(audit=fresh_audit,auditBlob=fresh_audit_blob,receipt=fresh_receipt,receiptBlob=fresh_receipt_blob)
+              data=dict(shadow=shadow,steering=steering,prior=prior,market=market,research=research,proof=proof,chain=chain,priority=priority,now=dt.datetime.now(dt.timezone.utc).isoformat(),newDecisionInputs=decision_inputs,completionTimes=completed_times,freshResearch=fresh)
               (d/'input.json').write_text(json.dumps(data,allow_nan=False))
               (d/'meta.json').write_text(json.dumps(dict(shadow=sh,steering=st,prior=old,market=mb,research=rb,proof=pb)))
               print('OMEGA_FINANCE_INPUTS_VERIFIED')
