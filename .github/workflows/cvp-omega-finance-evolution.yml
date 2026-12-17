@@ -19,15 +19,18 @@ jobs:
     outputs:
       again: ${{ steps.persist.outputs.again }}
       remote: ${{ steps.persist.outputs.remote }}
+      transport: ${{ steps.persist.outputs.transport }}
     steps:
       - name: Fetch pinned private inputs
         env:
+          MODAL_DIRECT_AVAILABLE: ${{ secrets.MODAL_TOKEN_ID != '' && secrets.MODAL_TOKEN_SECRET != '' }}
+          MODAL_OIDC_AVAILABLE: ${{ (vars.MODAL_OIDC_TRUST_ID != '' || secrets.MODAL_OIDC_TRUST_ID != '') && vars.MODAL_OIDC_AUDIENCE != '' }}
           BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
           BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import base64,hashlib,json,os,pathlib,re,urllib.request,urllib.parse,urllib.error
+          import base64,datetime as dt,hashlib,json,os,pathlib,re,urllib.request,urllib.parse,urllib.error
           try:
               token=os.environ['BRIDGE_TOKEN'];cfg=json.loads(os.environ['BRIDGE_CONFIG']);repo,ref,ledger=[cfg[k] for k in ('repo','ref','ledger')]
               assert re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo)
@@ -46,10 +49,12 @@ jobs:
                       raise
                   r=base64.b64decode(x['content']);assert len(r)<4000000 and x['sha']==hashlib.sha1(b'blob '+str(len(r)).encode()+b'\0'+r).hexdigest()
                   return x['sha'],r
-              for name,local,pin in [('evolution_planner_v2.py','planner.py','389a2a70799b862463686882b79906cd9075d07f'),('finance_decision_v1.py','decision.py','4b582ff5cc73044d0f417067f7d7b580d4913466')]:
+              for name,local,pin in [('evolution_planner_v3.py','planner.py','411e5933d2a6cad92afdd8e545bc7eb8593c911d'),('finance_decision_v1.py','decision.py','4b582ff5cc73044d0f417067f7d7b580d4913466')]:
                   sha,r=raw(name);assert sha==pin;(d/local).write_bytes(r)
               lb,l=raw('operational-ledger.json');sb,s=raw('steering.json');pb,p=raw('evolution-state.json',True)
-              (d/'input.json').write_text(json.dumps(dict(ledger=json.loads(l),steering=json.loads(s),prior=json.loads(p) if p else None,source=lb),allow_nan=False))
+              prior=json.loads(p) if p else None
+              transport=dict(directBindingPresent=os.environ.get('MODAL_DIRECT_AVAILABLE')=='true',oidcTrustAndAudiencePresent=os.environ.get('MODAL_OIDC_AVAILABLE')=='true',lastRequestedDay=prior.get('transportLastRequestedDay') if prior else None,utcDay=dt.datetime.now(dt.timezone.utc).date().isoformat())
+              (d/'input.json').write_text(json.dumps(dict(ledger=json.loads(l),steering=json.loads(s),prior=prior,source=lb,transport=transport),allow_nan=False))
               (d/'meta.json').write_text(json.dumps(dict(ledger=lb,steering=sb,prior=pb)))
               print('OMEGA_EVOLUTION_INPUTS_VERIFIED')
           except Exception:raise SystemExit('OMEGA_EVOLUTION_INPUT_BLOCKED') from None
@@ -190,7 +195,7 @@ jobs:
               with urllib.request.urlopen(urllib.request.Request(url('evolution-state.json'),data=json.dumps(payload).encode(),method='PUT',headers=h),timeout=30) as res:assert res.status in (200,201)
               assert json.loads(base64.b64decode(get('evolution-state.json')['content']))==q
               again=q['executed'] is not None and q['history'][q['executed']]['status']=='QA_PASS'
-              with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('again='+str(again).lower()+'\nremote='+str(again and q['executed']=='REMOTE_AUTHORITY_QA').lower()+'\n')
+              with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('again='+str(again).lower()+'\nremote='+str(again and q['executed']=='REMOTE_AUTHORITY_QA').lower()+'\ntransport='+str(q['transportRecheckRequested']).lower()+'\n')
               print('OMEGA_EVOLUTION_CHECKPOINT_VERIFIED')
           except Exception:raise SystemExit('OMEGA_EVOLUTION_PERSIST_BLOCKED') from None
           PY
@@ -246,3 +251,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run cvp-omega-finance-evolution.yml --repo "$GITHUB_REPOSITORY" --ref public-feed-recursion-test
+  wake_transport:
+    needs: evolve
+    if: needs.evolve.result == 'success' && needs.evolve.outputs.transport == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Requalify available identity without starting GPU
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run cvp-omega-finance-transport-qa.yml --repo "$GITHUB_REPOSITORY" --ref public-feed-recursion-test
