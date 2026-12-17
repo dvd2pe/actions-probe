@@ -1,0 +1,144 @@
+name: CVP public typed hypothesis execution pilot
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-finance-hypothesis-engine.yml']
+permissions:
+  contents: read
+concurrency:
+  group: cvp-typed-hypothesis-engine
+  cancel-in-progress: false
+jobs:
+  screen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DIGEST: 1b6cafc29db06e48ea8bfc6515d5d89eec65844beb696ce71e5d459804ba57c1
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install numerical engine
+        run: |
+          python -m pip install --only-binary=:all: numpy==2.2.6 pandas==2.2.3
+      - name: Compile typed research hypotheses and evaluate causal signals
+        run: |
+          python - <<'PY'
+          import base64,hashlib,io,itertools,json,os,subprocess
+          from pathlib import Path
+          import numpy as np,pandas as pd
+          def digest(x):return hashlib.sha256(json.dumps(x,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
+          def read(path):
+              e=json.loads(subprocess.check_output(['gh','api','repos/'+os.environ['GITHUB_REPOSITORY']+'/contents/'+path+'?ref=lab/public-prediction-controls']))
+              return base64.b64decode(e['content']),e['sha']
+          d=os.environ['DIGEST'];m,_=read('.cvp/datasets/'+d+'.json');m=json.loads(m);raw,blob=read(m['path'])
+          assert m['scope']=='PUBLIC_MARKET_DATA_ONLY' and m['sha256']==d==hashlib.sha256(raw).hexdigest() and blob==m['git_blob_sha']
+          rawledger,ledgerblob=read('.cvp/finance-public-ledger.json');ledger=json.loads(rawledger)
+          assert ledger['dataset_sha256']==d and ledger['certified']==ledger['real_orders']==0
+          data=np.load(io.BytesIO(raw),allow_pickle=False);assert set(data.files)=={'BTCUSDT','ETHUSDT'}
+          grammar={'feature':('ret1','ret5','volume5','vol10','range5'),'transform':('rank','zscore','difference'),'pair':('none','ret5','volume5'),'direction':('positive','negative'),'hold_hours':(6,24,48)}
+          def validate(p,seen):
+              assert set(p)=={'version','ledger_digest','action','hypothesis'}
+              assert type(p['version']) is int and p['version']==1 and p['ledger_digest']==digest(ledger) and p['action']=='SCREEN_PUBLIC_PAPER_ONLY'
+              h=p['hypothesis'];assert set(h)==set(grammar)
+              for k,v in h.items():assert type(v) is type(grammar[k][0]) and v in grammar[k]
+              assert h['feature']!=h['pair']
+              key=digest(dict(dataset=d,hypothesis=h));assert key not in seen;return key
+          proposals=[];seen=set()
+          for values in itertools.product(*grammar.values()):
+              h=dict(zip(grammar,values))
+              if h['feature']==h['pair']:continue
+              p=dict(version=1,ledger_digest=digest(ledger),action='SCREEN_PUBLIC_PAPER_ONLY',hypothesis=h)
+              key=validate(p,seen);seen.add(key);proposals.append((key,h))
+          assert len(seen)==234
+          def features(a):
+              c=pd.Series(a[:,4]);v=pd.Series(a[:,5])
+              return {'ret1':c.pct_change(1),'ret5':c.pct_change(5),'volume5':v/v.rolling(5).mean()-1,'vol10':c.pct_change().rolling(10).std(),'range5':pd.Series((a[:,2]-a[:,3])/a[:,4]).rolling(5).mean()}
+          def compile_signal(f,h):
+              x=f[h['feature']]
+              def scale(s):
+                  if h['transform']=='rank':return s.rolling(48,min_periods=48).rank(pct=True)-.5
+                  if h['transform']=='zscore':return (s-s.rolling(48).mean())/s.rolling(48).std().replace(0,np.nan)
+                  return s-s.shift(5)
+              x=scale(x)
+              if h['pair']!='none':x=x-scale(f[h['pair']])
+              return x.to_numpy()*(1 if h['direction']=='positive' else -1)
+          def metric(rs):
+              x=np.asarray(rs);n=len(x);eq=np.r_[1.,np.cumprod(1+x)];g=float(x[x>0].sum());l=float(-x[x<0].sum())
+              return dict(n=n,win=float(np.mean(x>0)) if n else None,net=float(eq[-1]-1),dd=float(np.max(1-eq/np.maximum.accumulate(eq))),pf=g/l if l else None)
+          def replay(a,idx,lo,hi,hold,cost):
+              out=[];last=-1
+              for i in idx:
+                  e=i+2;j=e+hold
+                  if e<lo or e<=last:continue
+                  if j>=hi:break
+                  out.append(a[j,1]/a[e,1]*(1-cost/2)/(1+cost/2)-1);last=j
+              return metric(out)
+          def good(x,n):
+              return x['n']>=n and x['win']>=.75 and x['net']>0 and x['dd']<=.10 and (x['pf'] is None or x['pf']>=1.2)
+          reports=[];causal_checks=0
+          for sym in data.files:
+              a=data[sym];assert a.shape==(8760,6) and np.all(np.diff(a[:,0])==3600000)
+              n=len(a);t=int(.45*n);u=int(.65*n);f=features(a);truncated=features(a[:t]);tested=0;selected=[];trpass=0
+              for key,h in proposals:
+                  x=compile_signal(f,h);short=compile_signal(truncated,h)
+                  assert np.allclose(x[:t],short,equal_nan=True,rtol=1e-10,atol=1e-12);causal_checks+=1
+                  valid=x[60:t-2-h['hold_hours']];valid=valid[np.isfinite(valid)]
+                  if not len(valid):
+                      tested+=3;continue
+                  for quantile in (.65,.8,.9):
+                      threshold=float(np.quantile(valid,quantile));idx=np.flatnonzero(np.isfinite(x)&(x>max(0.,threshold)))
+                      tested+=1;hold=h['hold_hours'];tr=replay(a,idx,0,t,hold,.0039)
+                      if not good(tr,50):continue
+                      trpass+=1;va=replay(a,idx,t,u,hold,.0039)
+                      if good(va,20):selected.append((va['net'],key,h,quantile,threshold,idx,tr,va))
+              locked=[]
+              if selected:
+                  _,key,h,q,v,idx,tr,va=max(selected,key=lambda x:x[0])
+                  locked.append(dict(key=key,hypothesis=h,quantile=q,threshold=v,train=tr,validation=va,test=replay(a,idx,u,n,h['hold_hours'],.0024),stress=replay(a,idx,u,n,h['hold_hours'],.0039)))
+              reports.append(dict(symbol=sym,policies=tested,training_pass=trpass,validation_pass=len(selected),locked=locked))
+          assert causal_checks==468 and all(r['policies']==702 for r in reports)
+          out=dict(scope='TYPED_DETERMINISTIC_RESEARCH_ONLY',run=os.environ['GITHUB_RUN_ID'],dataset_sha256=d,ledger_digest=digest(ledger),ledger_blob=ledgerblob,hypothesis_keys=sorted(seen),causality_checks=causal_checks,reports=reports,glm_inference=False,certified=0,real_orders=0)
+          Path('/tmp/cvp-typed.json').write_text(json.dumps(out,allow_nan=False))
+          print('CVP_TYPED_RESULT',json.dumps({k:v for k,v in out.items() if k!='hypothesis_keys'},allow_nan=False),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cvp-typed-result
+          path: /tmp/cvp-typed.json
+          retention-days: 7
+          if-no-files-found: error
+  verify:
+    needs: screen
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cvp-typed-result
+      - name: Validate receipt and persist exact hypothesis identities
+        run: |
+          python3 - <<'PY'
+          import base64,hashlib,json,os,re,subprocess
+          r=json.load(open('cvp-typed.json'));assert r['run']==os.environ['GITHUB_RUN_ID']
+          assert r['scope']=='TYPED_DETERMINISTIC_RESEARCH_ONLY' and not r['glm_inference'] and r['certified']==r['real_orders']==0
+          assert r['causality_checks']==468 and len(r['hypothesis_keys'])==len(set(r['hypothesis_keys']))==234
+          assert all(re.fullmatch('[a-f0-9]{64}',k) for k in r['hypothesis_keys'])
+          assert len(r['reports'])==2 and {x['symbol'] for x in r['reports']}=={'BTCUSDT','ETHUSDT'}
+          assert all(x['policies']==702 and 0<=x['validation_pass']<=x['training_pass']<=702 for x in r['reports'])
+          repo='repos/'+os.environ['GITHUB_REPOSITORY']+'/contents/'
+          e=json.loads(subprocess.check_output(['gh','api',repo+'.cvp/finance-public-ledger.json?ref=lab/public-prediction-controls']))
+          assert e['sha']==r['ledger_blob']
+          ledger=json.loads(base64.b64decode(e['content']))
+          assert hashlib.sha256(json.dumps(ledger,sort_keys=True,separators=(',',':')).encode()).hexdigest()==r['ledger_digest']
+          assert ledger['dataset_sha256']==r['dataset_sha256']
+          p=repo+'.cvp/typed-receipts/'+r['run']+'.json'
+          payload=dict(branch='lab/public-prediction-controls',message='CVP verified typed hypothesis receipt '+r['run'],content=base64.b64encode(open('cvp-typed.json','rb').read()).decode())
+          v=json.loads(subprocess.check_output(['gh','api','--method','PUT',p,'--input','-'],input=json.dumps(payload).encode()))
+          print('CVP_TYPED_PERSISTED',json.dumps(dict(commit=v['commit']['sha'],hypotheses=234,policies=1404,causality_checks=468,glm=False,certified=0)),flush=True)
+          PY
