@@ -18,6 +18,7 @@ jobs:
     environment: private-ledger-bridge
     outputs:
       again: ${{ steps.persist.outputs.again }}
+      remote: ${{ steps.persist.outputs.remote }}
     steps:
       - name: Fetch pinned private inputs
         env:
@@ -45,7 +46,7 @@ jobs:
                       raise
                   r=base64.b64decode(x['content']);assert len(r)<4000000 and x['sha']==hashlib.sha1(b'blob '+str(len(r)).encode()+b'\0'+r).hexdigest()
                   return x['sha'],r
-              for name,local,pin in [('evolution_planner_v1.py','planner.py','94c4ad4e9ae15d2934480f9cbf87f6ec5730d9af'),('finance_decision_v1.py','decision.py','4b582ff5cc73044d0f417067f7d7b580d4913466')]:
+              for name,local,pin in [('evolution_planner_v2.py','planner.py','389a2a70799b862463686882b79906cd9075d07f'),('finance_decision_v1.py','decision.py','4b582ff5cc73044d0f417067f7d7b580d4913466')]:
                   sha,r=raw(name);assert sha==pin;(d/local).write_bytes(r)
               lb,l=raw('operational-ledger.json');sb,s=raw('steering.json');pb,p=raw('evolution-state.json',True)
               (d/'input.json').write_text(json.dumps(dict(ledger=json.loads(l),steering=json.loads(s),prior=json.loads(p) if p else None,source=lb),allow_nan=False))
@@ -65,7 +66,7 @@ jobs:
           run(['planner.py','--test'])
           a=run(['planner.py'],data);assert a==run(['planner.py'],data)
           p=json.loads(a);selected=p['selected'];p['executed']=None
-          if selected:
+          if selected and selected['task']!='REMOTE_AUTHORITY_QA':
               task=selected['task'];assert task in ('AUTHORITY_QA','DECISION_QA')
               try:
                   if task=='AUTHORITY_QA':
@@ -79,9 +80,84 @@ jobs:
                   result=dict(status='QA_FAILED',receipt=dict(scope='ISOLATED_QA_FAILURE_NO_PROMOTION'))
               p['history'][task]=result;p['executed']=task
               print('OMEGA_EVOLUTION_QA_PASS' if result['status']=='QA_PASS' else 'OMEGA_EVOLUTION_QA_FAILED')
+          elif selected:print('OMEGA_EVOLUTION_REMOTE_QA_SELECTED')
           else:print('OMEGA_EVOLUTION_NO_READY_ACTION')
           (d/'output.json').write_text(json.dumps(p,sort_keys=True,allow_nan=False))
           print('OMEGA_EVOLUTION_PLAN_REPLAY_PASS')
+          PY
+      - name: Run real isolated remote CAS and recovery qualification
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,concurrent.futures as cf,hashlib,json,os,pathlib,re,threading,time,urllib.request,urllib.parse,urllib.error
+          d=pathlib.Path(os.environ['RUNNER_TEMP'])/'omega-evolution';p=json.loads((d/'output.json').read_text())
+          if not p['selected'] or p['selected']['task']!='REMOTE_AUTHORITY_QA':raise SystemExit(0)
+          task='REMOTE_AUTHORITY_QA'
+          try:
+              cfg=json.loads(os.environ['BRIDGE_CONFIG']);repo,ref,ledger=[cfg[k] for k in ('repo','ref','ledger')]
+              assert re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ref)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ledger) and not ledger.startswith('/') and '..' not in ledger.split('/') and ledger.endswith('/GVP_STATUS.json')
+              rid=os.environ['GITHUB_RUN_ID'];assert re.fullmatch('[0-9]{1,20}',rid)
+              root=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/decentralized-omega-v1/instances/finance/'
+              name='qa/remote-cas-'+rid+'.json'
+              h={'Authorization':'Bearer '+os.environ['BRIDGE_TOKEN'],'Accept':'application/vnd.github+json','User-Agent':'omega-finance-cas-qa'}
+              base='https://api.github.com/repos/'+repo
+              def api(path,body=None):
+                  req=urllib.request.Request(base+path,data=None if body is None else json.dumps(body).encode(),method='GET' if body is None else 'PUT',headers=h)
+                  with urllib.request.urlopen(req,timeout=25) as res:return json.load(res)
+              assert api('')['private'] is True
+              path='/contents/'+urllib.parse.quote(root+name,safe='/')
+              def read():
+                  x=api(path+'?ref='+urllib.parse.quote(ref,safe='/'));raw=base64.b64decode(x['content'])
+                  assert x['sha']==hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
+                  return x['sha'],json.loads(raw)
+              def write(q,sha=None):
+                  body={'message':'[skip ci] isolated Finance CAS qualification','branch':ref,'content':base64.b64encode(json.dumps(q,sort_keys=True,allow_nan=False).encode()).decode()}
+                  if sha:body['sha']=sha
+                  try:api(path,body);return 'ACCEPTED'
+                  except urllib.error.HTTPError as ex:
+                      if ex.code in (409,422):return 'CONFLICT'
+                      raise
+              initial=dict(schema='OMEGA_ISOLATED_REMOTE_CAS_QA_V1',scope='ISOLATED_TEST_ONLY',run=rid,revision=0,owner=None,paused=False,lastGood='verified-baseline',candidate=None,realEUR=0,certified=False)
+              for i in range(3):
+                  if write(initial)=='ACCEPTED':break
+                  time.sleep(1+i)
+              else:raise AssertionError('CREATE_CONFLICT')
+              start,s=read();assert s==initial
+              barrier=threading.Barrier(2)
+              def contend(owner):
+                  barrier.wait(timeout=10)
+                  return owner,write(dict(initial,revision=1,owner=owner),start)
+              with cf.ThreadPoolExecutor(max_workers=2) as pool:
+                  a=pool.submit(contend,'writer-a');b=pool.submit(contend,'writer-b');race=dict([a.result(timeout=40),b.result(timeout=40)])
+              assert sorted(race.values())==['ACCEPTED','CONFLICT']
+              sh,s=read();winner=next(k for k,v in race.items() if v=='ACCEPTED')
+              assert s==dict(initial,revision=1,owner=winner)
+              assert write(dict(initial,revision=1,owner='stale'),start)=='CONFLICT' and read()==(sh,s)
+              paused=dict(s,revision=2,paused=True,owner=None)
+              assert write(paused,sh)=='ACCEPTED'
+              sh2,s2=read();assert s2==paused
+              assert write(dict(s,revision=2,owner='stale'),sh)=='CONFLICT'
+              resumed=dict(paused,revision=3,paused=False,owner='recovery',candidate='faulty')
+              assert write(resumed,sh2)=='ACCEPTED'
+              sh3,s3=read();assert s3==resumed
+              recovered=dict(resumed,revision=4,owner=None,candidate=None)
+              assert write(recovered,sh3)=='ACCEPTED'
+              sh4,s4=read();assert s4==recovered
+              assert write(dict(resumed,revision=4,owner='stale'),sh3)=='CONFLICT'
+              assert read()==(sh4,recovered)
+              receipt=dict(scope='ACTUAL_PRIVATE_GITHUB_CAS_ISOLATED_ONLY',run=rid,path=name,finalBlob=sh4,startBlob=start,accepted=1,rejected=1,staleRejected=3,rollbackPreserved=True,finalRevision=4,productionFenceVerified=False)
+              p['history'][task]=dict(status='QA_PASS',receipt=receipt)
+              print('OMEGA_REMOTE_CAS_QA_PASS')
+          except Exception:
+              p['history'][task]=dict(status='QA_FAILED',receipt=dict(scope='REMOTE_CAS_QA_FAILED_NO_PRODUCTION_CHANGE'))
+              print('OMEGA_REMOTE_CAS_QA_FAILED')
+          p['executed']=task
+          (d/'output.json').write_text(json.dumps(p,sort_keys=True,allow_nan=False))
           PY
       - name: Persist private evolution checkpoint with compare-and-swap
         id: persist
@@ -114,16 +190,52 @@ jobs:
               with urllib.request.urlopen(urllib.request.Request(url('evolution-state.json'),data=json.dumps(payload).encode(),method='PUT',headers=h),timeout=30) as res:assert res.status in (200,201)
               assert json.loads(base64.b64decode(get('evolution-state.json')['content']))==q
               again=q['executed'] is not None and q['history'][q['executed']]['status']=='QA_PASS'
-              with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('again='+str(again).lower()+'\n')
+              with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('again='+str(again).lower()+'\nremote='+str(again and q['executed']=='REMOTE_AUTHORITY_QA').lower()+'\n')
               print('OMEGA_EVOLUTION_CHECKPOINT_VERIFIED')
           except Exception:raise SystemExit('OMEGA_EVOLUTION_PERSIST_BLOCKED') from None
           PY
       - name: Remove private temporary inputs
         if: always()
         run: rm -rf "$RUNNER_TEMP/omega-evolution"
-  wake:
+  audit_remote:
     needs: evolve
-    if: needs.evolve.outputs.again == 'true'
+    if: needs.evolve.outputs.remote == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    environment: private-ledger-bridge
+    steps:
+      - name: Fresh runner verifies isolated final recovery checkpoint
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json,base64,os,urllib.request,urllib.parse,re,hashlib
+          try:
+              cfg=json.loads(os.environ['BRIDGE_CONFIG']);repo,ref,ledger=[cfg[k] for k in ('repo','ref','ledger')]
+              assert re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ref)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ledger) and not ledger.startswith('/') and '..' not in ledger.split('/') and ledger.endswith('/GVP_STATUS.json')
+              rid=os.environ['GITHUB_RUN_ID'];assert re.fullmatch('[0-9]{1,20}',rid)
+              root=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/decentralized-omega-v1/instances/finance/'
+              def read(path):
+                  u='https://api.github.com/repos/'+repo+'/contents/'+urllib.parse.quote(root+path,safe='/')+'?ref='+urllib.parse.quote(ref,safe='/')
+                  with urllib.request.urlopen(urllib.request.Request(u,headers={'Authorization':'Bearer '+os.environ['BRIDGE_TOKEN'],'Accept':'application/vnd.github+json','User-Agent':'omega-finance-independent-cas-audit'}),timeout=20) as res:x=json.load(res)
+                  r=base64.b64decode(x['content']);assert x['sha']==hashlib.sha1(b'blob '+str(len(r)).encode()+b'\0'+r).hexdigest()
+                  return x['sha'],json.loads(r)
+              _,state=read('evolution-state.json');assert state['run']==rid and state['executed']=='REMOTE_AUTHORITY_QA'
+              rec=state['history']['REMOTE_AUTHORITY_QA'];assert rec['status']=='QA_PASS';r=rec['receipt']
+              assert r['path']=='qa/remote-cas-'+rid+'.json' and r['productionFenceVerified'] is False
+              sha,final=read(r['path'])
+              assert sha==r['finalBlob'] and final==dict(schema='OMEGA_ISOLATED_REMOTE_CAS_QA_V1',scope='ISOLATED_TEST_ONLY',run=rid,revision=4,owner=None,paused=False,lastGood='verified-baseline',candidate=None,realEUR=0,certified=False)
+              assert r['accepted']==r['rejected']==1 and r['staleRejected']==3 and r['rollbackPreserved'] is True
+              print('OMEGA_REMOTE_CAS_INDEPENDENT_FINAL_PASS')
+          except Exception:raise SystemExit('OMEGA_REMOTE_CAS_INDEPENDENT_FINAL_BLOCKED') from None
+          PY
+  wake:
+    needs: [evolve, audit_remote]
+    if: always() && needs.evolve.result == 'success' && needs.evolve.outputs.again == 'true' && (needs.audit_remote.result == 'success' || needs.audit_remote.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
