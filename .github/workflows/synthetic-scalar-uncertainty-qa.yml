@@ -1,0 +1,72 @@
+name: Finite synthetic scalar uncertainty QA
+on:
+  push:
+    branches: [lab/synthetic-cpu-comparison-20261217]
+    paths: ['.github/workflows/synthetic-scalar-uncertainty-qa.yml']
+permissions: {}
+jobs:
+  numerical:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Reproduce seeded regression, apply reviewed correction, and compare with independent arithmetic
+        run: |
+          python3 - <<'PY'
+          import math, random, statistics, time, json, pathlib, subprocess, sys
+          from fractions import Fraction
+          source = """import math
+          def estimate(values, sigma, weighted=True):
+              if len(values) != len(sigma) or len(values) < 2:
+                  raise ValueError('length')
+              if not all(math.isfinite(x) for x in values):
+                  raise ValueError('nonfinite value')
+              if not all(math.isfinite(s) and 1e-6 <= s <= 1e6 for s in sigma):
+                  raise ValueError('invalid sigma')
+              if weighted:
+                  w = [1 / s**2 for s in sigma]
+                  total = math.fsum(w)
+                  center = math.fsum(x * a / total for x, a in zip(values, w))
+                  se = 1 / total
+              else:
+                  center = math.fsum(x / len(values) for x in values)
+                  se = math.sqrt(math.fsum(s*s for s in sigma)) / len(values)
+              if not math.isfinite(center):
+                  raise ValueError('overflow')
+              return center, se
+          """
+          t=time.perf_counter()
+          before={};exec(source,before)
+          try:
+              assert math.isclose(before['estimate']([3]*4,[1]*4)[1],.5)
+          except AssertionError: failed=True
+          else: raise AssertionError("seed regression did not reproduce")
+          patch_start=time.perf_counter()
+          fixed=source.replace("se = 1 / total","se = math.sqrt(1 / total)")
+          pathlib.Path("estimator.py").write_text(fixed)
+          from estimator import estimate
+          patch_seconds=time.perf_counter()-patch_start
+          cases=0
+          for n in range(2,22):
+              x=list(range(n));s=[1+i%4 for i in x]
+              w=[Fraction(1,i*i) for i in s]
+              expected=sum(a*b for a,b in zip(x,w))/sum(w)
+              variance=sum((a/sum(w))**2*b*b for a,b in zip(w,s))
+              mu,se=estimate(x,s)
+              assert abs(mu-float(expected))<1e-12 and abs(se*se-float(variance))<1e-12
+              cases+=1
+          # independent subprocess checks fixed output using a direct analytic example
+          start=time.perf_counter()
+          subprocess.run([sys.executable,"-c","from estimator import estimate; import math; assert math.isclose(estimate([2,10],[1,2])[0],3.6); assert math.isclose(estimate([2,10],[1,2])[1]**2,.8)"],check=True)
+          audit_seconds=time.perf_counter()-start
+          rng=random.Random(1234); outcomes={}
+          for weighted in [False,True]:
+              rng.seed(1234); errors=[];coverage=0
+              for _ in range(2000):
+                  sig=[1,1,1,1,5,5,5,5];values=[rng.gauss(10,s) for s in sig]
+                  mu,se=estimate(values,sig,weighted);errors.append((mu-10)**2)
+                  coverage+=abs(mu-10)<=1.959963984540054*se
+              outcomes[str(weighted)]={"rmse":math.sqrt(statistics.mean(errors)),"coverage":coverage/2000}
+          assert outcomes["True"]["rmse"]<outcomes["False"]["rmse"]
+          assert .92<=outcomes["True"]["coverage"]<=.98
+          print("SYNTHETIC_SCALAR_QA "+json.dumps(dict(scope="GENERIC_SCALAR_SYNTHETIC_QA_ONLY",seeded_failure_reproduced=failed,corrected=True,oracle_cases=cases,independent_process=True,replicates_per_method=2000,outcomes=outcomes,patch_seconds=patch_seconds,audit_seconds=audit_seconds,elapsed_seconds=time.perf_counter()-t,gpu_sessions=0,production_cycles=0,scientific_validation=False)),flush=True)
+          PY
