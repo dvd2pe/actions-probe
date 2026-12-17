@@ -1,0 +1,113 @@
+name: CVP public timestamped trade flow prospective probe
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-stream-flow.yml']
+permissions:
+  contents: read
+jobs:
+  flow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install websockets==15.0.1
+      - name: Observe public trades and quotes, freeze and settle fixed paper hypotheses
+        run: |
+          python - <<'PY'
+          import json,math,time,collections
+          from websockets.sync.client import connect
+          def now():return time.time_ns()//1000000
+          def log(tag,row):print(tag,json.dumps(row,allow_nan=False),flush=True)
+          symbols=['BTCUSDT','ETHUSDT','SOLUSDT']
+          holds=[15,60]
+          costs=[.0004,.001,.0024,.0039]
+          def flow(trades):
+              total=sum(abs(q) for _,q in trades)
+              return sum(q for _,q in trades)/total if total else 0.
+          assert flow([(0,2.),(1,-1.)])==1/3 and flow([])==0.
+          def net(a,b,c):return b/a*(1-.0005)/(1+.0005)*(1-c)-1
+          assert net(100,100,.001)<0 and net(100,101,.001)>0
+          log('STREAM_CHECKS',{'passed':4,'paperOnly':True,'realEUR':0})
+          # One market-data-only connection; no credentials, account access or orders.
+          streams='/'.join(x.lower()+'@'+kind for x in symbols for kind in ('aggTrade','ticker'))
+          uri='wss://data-stream.binance.vision/stream?streams='+streams
+          stats={x:{'trades':0,'tickers':0,'stale':0,'gaps':0,'duplicate':0,'maxLatencyMs':0,'lastTradeId':None,'lastTickerTime':0} for x in symbols}
+          trades={x:collections.deque() for x in symbols};quotes={}
+          slots={(x,h):{'next':0,'pending':None,'episodes':[]} for x in symbols for h in holds}
+          started=now();end=started+240000;events=0
+          def tick(t):
+              for (x,h),slot in slots.items():
+                  p=slot['pending']
+                  if p:
+                      deadline=p['entryDue'] if 'entry' not in p else p['exitDue']
+                      if t>deadline+2500:
+                          p.update(status='UNSCORED_TIMELY_QUOTE');log('STREAM_RESULT',p)
+                          slot['episodes'].append(p);slot['pending']=None;slot['next']=t+1000
+                      continue
+                  if t<started+20000 or t<slot['next'] or t+1000+h*1000+3000>end:continue
+                  q=quotes.get(x)
+                  if not q or t-q['received']>2000:continue
+                  dq=trades[x]
+                  while dq and dq[0][0]<t-10000:dq.popleft()
+                  if len(dq)<10:continue
+                  v=flow(dq)
+                  # Fixed exploratory hypotheses, not fit or optimized on this cohort.
+                  actions={'flow35':'LONG' if v>=.35 else 'CASH','flow60':'LONG' if v>=.60 else 'CASH'}
+                  p={'symbol':x,'holdSeconds':h,'frozenAt':t,'entryDue':t+1000,'imbalance':v,'tradeEvents':len(dq),'actions':actions,'status':'FROZEN','paperOnly':True}
+                  log('STREAM_FROZEN',p);slot['pending']=p
+          try:
+              with connect(uri,open_timeout=12,close_timeout=2,max_size=1024*1024,max_queue=128) as ws:
+                  while now()<end and events<500000:
+                      try:raw=ws.recv(timeout=.3)
+                      except TimeoutError:tick(now());continue
+                      t=now();events+=1
+                      d=json.loads(raw)['data'];x=d['s']
+                      if x not in stats:continue
+                      st=stats[x];e=int(d['E']);lat=t-e
+                      if not -500<=lat<=2000:st['stale']+=1;tick(t);continue
+                      st['maxLatencyMs']=max(st['maxLatencyMs'],lat)
+                      if d['e']=='aggTrade':
+                          tid=int(d['a']);last=st['lastTradeId']
+                          if last is not None and tid<=last:st['duplicate']+=1;continue
+                          if last is not None and tid!=last+1:st['gaps']+=1;trades[x].clear()
+                          st['lastTradeId']=tid
+                          q=float(d['q'])*float(d['p'])
+                          if math.isfinite(q) and q>0 and -500<=t-int(d['T'])<=2000:
+                              st['trades']+=1;trades[x].append((t,-q if d['m'] else q))
+                              while trades[x] and trades[x][0][0]<t-10000:trades[x].popleft()
+                      elif d['e']=='24hrTicker':
+                          if e<=st['lastTickerTime']:continue
+                          bid,ask,bs,az=map(float,(d['b'],d['a'],d['B'],d['A']))
+                          if not all(math.isfinite(z) for z in (bid,ask,bs,az)) or not (0<bid<=ask and bs>0 and az>0):continue
+                          st['lastTickerTime']=e;st['tickers']+=1
+                          quote={'eventTime':e,'received':t,'bid':bid,'ask':ask,'bidSize':bs,'askSize':az}
+                          quotes[x]=quote
+                          for h in holds:
+                              slot=slots[x,h];p=slot['pending']
+                              if not p:continue
+                              deadline=p['entryDue'] if 'entry' not in p else p['exitDue']
+                              if e<deadline or t<deadline or t>deadline+2500:continue
+                              if 'entry' not in p:
+                                  p['entry']=quote;p['exitDue']=t+h*1000
+                              else:
+                                  qty=10/(p['entry']['ask']*1.0005)
+                                  if qty<=min(p['entry']['askSize'],bs):
+                                      rr=[{'costBeyondSpread':c,'alwaysLongNet':net(p['entry']['ask'],bid,c),'candidateNet':{k:net(p['entry']['ask'],bid,c) if a=='LONG' else 0. for k,a in p['actions'].items()}} for c in costs]
+                                      p.update(status='SETTLED_EXPLORATORY',exit=quote,returns=rr)
+                                  else:p.update(status='UNSCORED_DEPTH')
+                                  log('STREAM_RESULT',p);slot['episodes'].append(p);slot['pending']=None;slot['next']=t+1000
+                      tick(t)
+          except Exception as e:
+              log('STREAM_FAILURE',{'type':type(e).__name__,'status':getattr(getattr(e,'response',None),'status_code',None)})
+              raise
+          for slot in slots.values():
+              if slot['pending']:
+                  slot['pending'].update(status='UNSCORED_END');log('STREAM_RESULT',slot['pending']);slot['episodes'].append(slot['pending'])
+          log('STREAM_STATS',{'events':events,'elapsedSeconds':(now()-started)/1000,'markets':stats,'scope':'ticker event timestamp, not matching-engine fill confirmation'})
+          settled=sum(sum(p['status']=='SETTLED_EXPLORATORY' for p in s['episodes']) for s in slots.values())
+          log('STREAM_DONE',{'settled':settled,'realEUR':0,'certified':False})
+          assert all(s['trades']>0 and s['tickers']>0 for s in stats.values()) and settled>0
+          PY
