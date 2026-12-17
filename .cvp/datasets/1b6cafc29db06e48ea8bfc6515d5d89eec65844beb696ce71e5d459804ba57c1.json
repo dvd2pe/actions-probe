@@ -1,0 +1,19 @@
+{
+  "bytes": 443868,
+  "end_exclusive": "2026-12-01",
+  "git_blob_sha": "a966af29755787d366d6b3875d894d4fa78f8892",
+  "origin": "Binance Vision public spot hourly archives",
+  "path": ".cvp/datasets/1b6cafc29db06e48ea8bfc6515d5d89eec65844beb696ce71e5d459804ba57c1.npz",
+  "real_orders": 0,
+  "rows": 17520,
+  "schema": 1,
+  "scope": "PUBLIC_MARKET_DATA_ONLY",
+  "sha256": "1b6cafc29db06e48ea8bfc6515d5d89eec65844beb696ce71e5d459804ba57c1",
+  "source_artifact": 17070843095,
+  "source_run": 49954118268,
+  "start": "2025-12-01",
+  "symbols": [
+    "BTCUSDT",
+    "ETHUSDT"
+  ]
+}
