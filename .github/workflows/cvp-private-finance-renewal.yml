@@ -83,6 +83,20 @@ jobs:
                   test=subprocess.run(['python3','-I','-c',cmd],cwd=tmp,env={'PATH':os.environ['PATH'],'HOME':tmp},capture_output=True,timeout=30)
                   assert test.returncode==0
               print('CVP_GENERIC_PRIORITY_ADAPTER_TESTS_PASS')
+              # Individual Finance steering gates new research; already-started audit remains intact.
+              omega=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/decentralized-omega-v1/instances/finance/'
+              def omega_read(name):
+                  x=api('/contents/'+urllib.parse.quote(omega+name,safe='/')+'?ref='+urllib.parse.quote(ref,safe='/'))
+                  return x['sha'],json.loads(base64.b64decode(x['content']))
+              authority_blob,authority=omega_read('authority.json');steering_blob,steering=omega_read('steering.json')
+              assert authority_blob=='47262973ec9227e0e1c8d3e698c01cfb526fc9e0'
+              assert authority['project']=='finance' and authority['paperOnly'] is True and authority['realEUR']==0 and authority['newDispatchAuthority'] is False
+              assert os.environ['GITHUB_REPOSITORY']==authority['allowedRepository'] and os.environ['GITHUB_REF']=='refs/heads/'+authority['allowedBranch']
+              assert '.github/workflows/cvp-private-finance-renewal.yml' in authority['executors']
+              assert steering['schema']=='CVP_PROJECT_STEERING_V1' and steering['project']=='finance' and type(steering['revision']) is int and steering['revision']>=1 and type(steering['paused']) is bool
+              print('OMEGA_FINANCE_RESEARCH_AUTHORITY_PASS')
+              if steering['paused']:
+                  print('OMEGA_FINANCE_RESEARCH_PAUSED');out();raise SystemExit(0)
               sh,s=read('renewal-state.json');ch,c=read('control.json')
               assert s['schema']=='CVP_EXTERNAL_FINANCE_RELAY_V2' and s['realEUR']==0 and s['certified'] is False
               assert c['schema']=='CVP_EXTERNAL_FINANCE_STEERING_V1' and c['paperOnly'] is True and type(c['paused']) is bool
@@ -431,3 +445,6 @@ jobs:
           if [[ "$AGAIN" != true ]]; then
             gh workflow run cvp-private-prospective.yml --repo "$GITHUB_REPOSITORY" --ref public-feed-recursion-test
           fi
+      - name: Notify individual Finance reconciliation
+        continue-on-error: true
+        run: gh workflow run cvp-omega-finance-reconcile.yml --repo "$GITHUB_REPOSITORY" --ref public-feed-recursion-test
