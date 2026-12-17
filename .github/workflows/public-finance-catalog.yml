@@ -1,0 +1,229 @@
+name: CVP finance bounded catalog director
+on:
+  push:
+    branches: [lab/public-prediction-controls]
+    paths: ['.github/workflows/public-finance-catalog.yml']
+  workflow_dispatch:
+    inputs:
+      parent:
+        description: Verified predecessor run
+        required: true
+      hop:
+        description: Bounded generation
+        required: true
+        default: '2'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: cvp-public-finance-memory
+  cancel-in-progress: false
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HOP: ${{ inputs.hop || '1' }}
+      PARENT: ${{ inputs.parent || '49954589650' }}
+    steps:
+      - name: Fetch durable ledger and verify source run
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/cvp
+          [[ "$HOP" == 1 || "$HOP" == 2 ]]
+          [[ "$PARENT" =~ ^[0-9]+$ ]]
+          if [[ "$HOP" == 1 ]]; then
+            [[ "$PARENT" == 49954589650 ]]
+            expected=".github/workflows/public-finance-memory.yml"
+          else
+            expected=".github/workflows/public-finance-catalog.yml"
+          fi
+          for i in $(seq 1 20); do
+            result=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PARENT" --jq '[.path,.head_branch,.status,.conclusion] | join("|")')
+            if [[ "$result" == "$expected|lab/public-prediction-controls|completed|success" ]]; then break; fi
+            sleep 3
+          done
+          [[ "$result" == "$expected|lab/public-prediction-controls|completed|success" ]]
+          gh api "repos/$GITHUB_REPOSITORY/contents/.cvp/finance-public-ledger.json?ref=lab/public-prediction-controls" > /tmp/ledger-envelope.json
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/49954118268" --jq '[.path,.head_branch,.status,.conclusion] | join("|")')" = ".github/workflows/public-finance-adaptive-successor.yml|lab/public-prediction-controls|completed|success"
+      - uses: actions/download-artifact@v4
+        with:
+          name: cvp-adaptive-state
+          run-id: '49954118268'
+          github-token: ${{ github.token }}
+          path: /tmp/cvp
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install numerical engine
+        run: |
+          python -m pip install --only-binary=:all: numpy==2.2.6
+      - name: Select and execute only an unseen catalog hypothesis
+        run: |
+          python - <<'PY'
+          import base64,datetime,hashlib,itertools,json,os
+          from pathlib import Path
+          import numpy as np
+          root=Path('/tmp/cvp')
+          e=json.load(open('/tmp/ledger-envelope.json'));old=base64.b64decode(e['content']);ledger=json.loads(old)
+          src=json.load(open(root/'state.json'))
+          digest=hashlib.sha256((root/'history.npz').read_bytes()).hexdigest()
+          assert ledger['schema']==1 and ledger['scope']=='PUBLIC_MARKET_RESEARCH_ONLY'
+          assert digest==ledger['dataset_sha256']==src['dataset_sha256'] and src['run']=='49954118268' and src['hop']==2
+          assert ledger['certified']==ledger['real_orders']==src['certified']==src['real_orders']==0
+          assert all(x['training_pass']==0 for x in src['reports'])
+          records=ledger['records'];assert len({x['family'] for x in records})==len(records)
+          assert any(x['run']==src['run'] and x['family']==src['family'] and x['training_qualified']==0 for x in records)
+          hop=int(os.environ['HOP']);parent=os.environ['PARENT']
+          catalog=('range_volume_breakout','crossmarket_lag','calendar_volatility_asymmetric_exit_v1','volatility_shock_recovery_v1','crossasset_stress_recovery_v1')
+          assert records[-1]['run']==parent or all(x in {r['family'] for r in records} for x in catalog)
+          done={x['family'] for x in records}
+          assert set(catalog[:3])<=done
+          skipped=[x for x in catalog if x in done]
+          remaining=[x for x in catalog if x not in done]
+          family=remaining[0] if remaining else None
+          assert family is None or family in catalog[3:]
+          def unseen(key,rows):return key not in {x['family'] for x in rows}
+          print('CVP_CATALOG_DECISION',json.dumps(dict(hop=hop,parent=parent,skipped=skipped,selected=family,planner='DETERMINISTIC_ALLOWLIST',glm=False,market_downloads=0)),flush=True)
+          if family is None:
+              result=dict(scope='CATALOG_EXHAUSTED',run=os.environ['GITHUB_RUN_ID'],base_blob=e['sha'],family=None,dataset_sha256=digest,certified=0,real_orders=0)
+          else:
+              data=np.load(root/'history.npz',allow_pickle=False);reports=[]
+              def metric(rs,cost):
+                  x=np.asarray(rs);x=(1+x)*(1-cost/2)/(1+cost/2)-1;n=len(x)
+                  eq=np.r_[1.,np.cumprod(1+x)];g=float(x[x>0].sum());l=float(-x[x<0].sum())
+                  return dict(n=n,win=float(np.mean(x>0)) if n else None,net=float(eq[-1]-1),dd=float(np.max(1-eq/np.maximum.accumulate(eq))),pf=g/l if l else None)
+              def good(m,minimum):
+                  return m['n']>=minimum and m['win']>=.75 and m['net']>0 and m['dd']<=.10 and (m['pf'] is None or m['pf']>=1.2)
+              for symbol in data.files:
+                  a=data[symbol];b=data['ETHUSDT' if symbol=='BTCUSDT' else 'BTCUSDT'];n=len(a);t=int(.45*n);u=int(.65*n)
+                  times=[datetime.datetime.fromtimestamp(x/1000,datetime.timezone.utc) for x in a[:,0]]
+                  hour=np.array([x.hour for x in times]);day=np.array([x.weekday() for x in times])
+                  r=np.diff(np.log(a[:,4]),prepend=np.log(a[0,4]));v=np.zeros(n)
+                  for i in range(24,n):v[i]=np.std(r[i-24:i])
+                  med=float(np.median(v[24:t]))
+                  # Entry timing is known at signal time. Two bars delayed.
+                  # Intrabar stop/target ambiguity always resolved against us.
+                  cache={}
+                  def outcome(e,hold,tp,sl):
+                      key=(e,hold,tp,sl)
+                      if key in cache:return cache[key]
+                      p=a[e,1];target=p*(1+tp);stop=p*(1-sl);last=e+hold
+                      for j in range(e,last):
+                          o,h,l=a[j,1:4]
+                          if o<=stop:val=o;break
+                          if o>=target:val=target;break
+                          if l<=stop:val=stop;break
+                          if h>=target:val=target;break
+                      else:j=last;val=a[last,1]
+                      out=(j,val/p-1);cache[key]=out;return out
+                  def replay(ix,lo,hi,hold,tp,sl):
+                      rs=[];last=-1
+                      for i in ix:
+                          e=i+2
+                          if e<lo or e<=last:continue
+                          if e+hold>=hi:break
+                          last,z=outcome(e,hold,tp,sl);rs.append(z)
+                      return rs
+                  tested=trpass=0;selected=[]
+                  for look,threshold,regime,hold,tp,sl in itertools.product((6,12,24),(.01,.02,.03),('quiet','active','all'),(6,24,48),(.006,.015),(.01,.025)):
+                      own=np.zeros(n);other=np.zeros(n)
+                      own[look:]=a[look:,4]/a[:-look,4]-1
+                      other[look:]=b[look:,4]/b[:-look,4]-1
+                      recovery=r>0
+                      mask=((own<=-threshold)&recovery) if family=='volatility_shock_recovery_v1' else ((other<=-threshold)&(own-other>=threshold/2)&recovery)
+                      if regime!='all':mask &= (v<=med if regime=='quiet' else v>med)
+                      mask[:24]=False;ix=np.flatnonzero(mask);tested+=1
+                      p=(look,threshold,regime,hold,tp,sl)
+                      tr=metric(replay(ix,0,t,hold,tp,sl),.0039)
+                      if not good(tr,50):continue
+                      trpass+=1;va=metric(replay(ix,t,u,hold,tp,sl),.0039)
+                      if good(va,20):selected.append((va['net'],p,ix,tr,va))
+                  locked=[]
+                  if selected:
+                      _,p,ix,tr,va=max(selected,key=lambda x:x[0])
+                      rr=replay(ix,u,n,*p[-3:]);locked.append(dict(policy=p,train=tr,validation=va,test=metric(rr,.0024),stress=metric(rr,.0039)))
+                  reports.append(dict(symbol=symbol,policies=tested,training_pass=trpass,validation_pass=len(selected),locked=locked))
+              record=dict(family=family,run=os.environ['GITHUB_RUN_ID'],policies=sum(x['policies'] for x in reports),training_qualified=sum(x['training_pass'] for x in reports),validation_qualified=sum(x['validation_pass'] for x in reports),locked=sum(len(x['locked']) for x in reports))
+              assert not unseen(family,records+[record])
+              result=dict(scope='PUBLIC_EXPERIMENT_RECEIPT',run=os.environ['GITHUB_RUN_ID'],base_blob=e['sha'],family=family,dataset_sha256=digest,record=record,reports=reports,certified=0,real_orders=0)
+          result.update(hop=hop,parent=parent,skipped=skipped)
+          (root/'memory-result.json').write_text(json.dumps(result,allow_nan=False))
+          print('CVP_MEMORY_RESULT',json.dumps(result,allow_nan=False),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cvp-memory-result
+          path: /tmp/cvp/memory-result.json
+          if-no-files-found: error
+          retention-days: 7
+  persist:
+    needs: research
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      next: ${{ steps.persist.outputs.next }}
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cvp-memory-result
+      - id: persist
+        name: Validate receipt and append ledger with compare-and-swap
+        run: |
+          python3 - <<'PY'
+          import base64,json,os,subprocess
+          r=json.load(open('memory-result.json'))
+          assert r['run']==os.environ['GITHUB_RUN_ID'] and r['certified']==r['real_orders']==0
+          catalog=('range_volume_breakout','crossmarket_lag','calendar_volatility_asymmetric_exit_v1','volatility_shock_recovery_v1','crossasset_stress_recovery_v1')
+          assert r['hop'] in (1,2) and r['family'] in (*catalog[3:],None)
+          next_action='HOLD'
+          path='repos/'+os.environ['GITHUB_REPOSITORY']+'/contents/.cvp/finance-public-ledger.json'
+          e=json.loads(subprocess.check_output(['gh','api',path+'?ref=lab/public-prediction-controls']))
+          old=json.loads(base64.b64decode(e['content']))
+          assert e['sha']==r['base_blob'] and old['dataset_sha256']==r['dataset_sha256']
+          assert old['certified']==old['real_orders']==0
+          done={x['family'] for x in old['records']}
+          assert r['skipped']==[x for x in catalog if x in done]
+          remaining=[x for x in catalog if x not in done]
+          assert r['family']==(remaining[0] if remaining else None)
+          if r['scope']=='CATALOG_EXHAUSTED':
+              assert not remaining
+              print('CVP_CATALOG_EXHAUSTED',len(done),flush=True)
+          else:
+              assert r['scope']=='PUBLIC_EXPERIMENT_RECEIPT' and not any(x['family']==r['family'] for x in old['records'])
+              rows=r['reports'];assert {x['symbol'] for x in rows}=={'BTCUSDT','ETHUSDT'} and len(rows)==2
+              assert all(x['policies']==324 and 0<=x['validation_pass']<=x['training_pass']<=324 for x in rows)
+              rec=r['record'];assert rec['run']==r['run'] and rec['family']==r['family'] and rec['policies']==648
+              assert rec['training_qualified']==sum(x['training_pass'] for x in rows)
+              assert rec['validation_qualified']==sum(x['validation_pass'] for x in rows)
+              assert rec['locked']==sum(len(x['locked']) for x in rows)
+              old['records'].append(rec)
+              payload=dict(message='CVP public experiment receipt '+r['run'],branch='lab/public-prediction-controls',sha=e['sha'],content=base64.b64encode((json.dumps(old,indent=2)+'\n').encode()).decode())
+              response=json.loads(subprocess.check_output(['gh','api','--method','PUT',path,'--input','-'],input=json.dumps(payload).encode()))
+              print('CVP_MEMORY_PERSISTED',json.dumps(dict(records=len(old['records']),commit=response['commit']['sha'],record=rec,certified=0)),flush=True)
+              if r['hop']==1 and rec['training_qualified']==0 and len(remaining)>1:
+                  next_action='CONTINUE'
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('next='+next_action+'\n')
+          print('CVP_CATALOG_QA',json.dumps(dict(hop=r['hop'],next=next_action,skipped=len(r['skipped']),certified=0)),flush=True)
+          PY
+  successor:
+    needs: persist
+    if: needs.persist.outputs.next == 'CONTINUE' && github.event_name == 'push'
+    permissions:
+      contents: read
+      actions: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Dispatch bounded next generation
+        run: |
+          set -euo pipefail
+          gh workflow run public-finance-catalog.yml --repo "$GITHUB_REPOSITORY" --ref lab/public-prediction-controls -f hop=2 -f parent="$GITHUB_RUN_ID"
+          echo "CVP_CATALOG_DISPATCHED parent=$GITHUB_RUN_ID hop=2"
