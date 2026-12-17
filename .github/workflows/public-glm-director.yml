@@ -3,16 +3,53 @@ on:
   push:
     branches: [lab/public-prediction-controls]
     paths: ['.github/workflows/public-glm-director.yml']
+  workflow_dispatch:
+    inputs:
+      hop:
+        description: Second qualification hop only
+        required: true
+      parent:
+        description: Successful predecessor run
+        required: true
 permissions:
   contents: read
+  actions: read
+concurrency:
+  group: cvp-glm-director-qualification
+  cancel-in-progress: false
 jobs:
   director:
     runs-on: ubuntu-latest
     timeout-minutes: 18
     env:
+      HOP: ${{ inputs.hop || '1' }}
+      PARENT: ${{ inputs.parent || '' }}
       OMP_NUM_THREADS: '4'
       OPENBLAS_NUM_THREADS: '1'
     steps:
+      - name: Validate authorized predecessor
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "$HOP" == 1 ]]; then
+            [[ -z "$PARENT" && "$GITHUB_EVENT_NAME" == push ]]
+          else
+            [[ "$HOP" == 2 && "$PARENT" =~ ^[0-9]+$ && "$PARENT" != "$GITHUB_RUN_ID" && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
+            for i in $(seq 1 30); do
+              result=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PARENT" --jq '[.path,.head_branch,.status,.conclusion,.head_sha] | join("|")')
+              if [[ "$result" == ".github/workflows/public-glm-director.yml|lab/public-prediction-controls|completed|success|$GITHUB_SHA" ]]; then break; fi
+              sleep 3
+            done
+            [[ "$result" == ".github/workflows/public-glm-director.yml|lab/public-prediction-controls|completed|success|$GITHUB_SHA" ]]
+          fi
+      - uses: actions/download-artifact@v4
+        if: env.HOP == '2'
+        with:
+          name: cvp-glm-feedback
+          run-id: ${{ env.PARENT }}
+          github-token: ${{ github.token }}
+          path: /tmp/cvp-predecessor
       - name: Fetch pinned CPU model and build pinned inference engine
         run: |
           set -euo pipefail
@@ -37,7 +74,8 @@ jobs:
           server=$!
           trap 'kill "$server" 2>/dev/null || true; tail -25 /tmp/cvp-director/server.log' EXIT
           python - <<'PY'
-          import collections,csv,datetime as dt,hashlib,io,json,math,time,urllib.request,zipfile
+          import collections,csv,datetime as dt,hashlib,io,json,math,os,time,urllib.request,zipfile
+          from pathlib import Path
           def log(tag,v):print(tag,json.dumps(v,allow_nan=False,sort_keys=True),flush=True)
           def fetch(url,timeout=25):
               with urllib.request.urlopen(url,timeout=timeout) as r:
@@ -45,6 +83,13 @@ jobs:
           def digest(v):return hashlib.sha256(json.dumps(v,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
           # Only public exchange data. Never read or transmit account or private-ledger data.
           symbols=['BTCUSDT','ETHUSDT','SOLUSDT'];data={};manifest={}
+          hop=int(os.environ['HOP']);parent=os.environ['PARENT'];run=os.environ['GITHUB_RUN_ID']
+          prior=[]
+          if hop==2:
+              receipt=json.loads(Path('/tmp/cvp-predecessor/feedback.json').read_text())
+              assert receipt['run']==parent and receipt['hop']==1 and receipt['realEUR']==0 and receipt['certified'] is False
+              assert len(receipt['history'])==6 and len({x['action'] for x in receipt['history']})==6
+              prior=[{'action':x['action'],'netPct':[z['netPct'] for z in x['qa']]} for x in receipt['history']]
           for sym in symbols:
               a=[]
               for day in (14,15):
@@ -61,6 +106,8 @@ jobs:
           log('DIRECTOR_DATA',{'rows':sum(map(len,data.values())),'hashes':manifest,'scope':'historical diagnostic, not prospective'})
           # Bounded task catalog. Model may choose tasks, never shell commands or costs.
           catalog={'TREND_5':('trend',5),'REVERSAL_5':('reversal',5),'TREND_15':('trend',15),'REVERSAL_15':('reversal',15),'TREND_30':('trend',30),'REVERSAL_30':('reversal',30)}
+          if hop==2:
+              catalog={f'{mode.upper()}_{h}':(mode,h) for mode in ('trend','reversal') for h in (10,20,45)}
           def execute(action):
               mode,h=catalog[action];out=[]
               for sym,a in data.items():
@@ -91,9 +138,9 @@ jobs:
               except Exception:time.sleep(2)
           else:raise RuntimeError('MODEL_NOT_READY')
           history=[]
-          for turn in range(6):
+          for turn in range(6 if hop==1 else 3):
               eligible=[k for k in catalog if k not in [r['action'] for r in history]]
-              state={'goal':'research net return after 22bp hypothetical total cost, paper only','eligible':eligible,'previous':[{'action':r['action'],'qa':r['qa']} for r in history],'prior_public_screen':{'tested':12000,'qualified':0}}
+              state={'goal':'research net return after 22bp hypothetical total cost, paper only','eligible':eligible,'previous':[{'action':r['action'],'qa':r['qa']} for r in history],'prior_public_screen':{'tested':12000,'qualified':0},'predecessor_feedback':prior}
               d=digest(state)
               prompt="Choose one eligible research experiment. Prefer unexplored hypotheses, use previous QA, do not claim profits or place orders. Return only JSON with key action. "+json.dumps(state,separators=(',',':'))
               schema={'type':'object','properties':{'action':{'type':'string','enum':eligible}},'required':['action'],'additionalProperties':False}
@@ -113,8 +160,60 @@ jobs:
               assert qa==execute(action) and len(qa)==3 and all(0<=x['positive']<=x['closed'] and math.isfinite(x['netPct']) for x in qa)
               history.append({'turn':turn,'stateDigest':d,'action':action,'qa':qa})
               log('DIRECTOR_QA',history[-1])
-          assert len({x['action'] for x in history})==6 and len({x['stateDigest'] for x in history})==6
-          from pathlib import Path
-          Path('/tmp/cvp-director/feedback.json').write_text(json.dumps({'history':history,'realEUR':0,'source':manifest},sort_keys=True))
+          rounds=6 if hop==1 else 3
+          assert len({x['action'] for x in history})==rounds and len({x['stateDigest'] for x in history})==rounds
+          Path('/tmp/cvp-director/feedback.json').write_text(json.dumps({'run':run,'hop':hop,'parent':parent,'history':history,'prior':prior,'realEUR':0,'certified':False,'source':manifest},sort_keys=True,allow_nan=False))
           log('DIRECTOR_DONE',{'model':'GLM-4-9B-Chat-Q4_K_M','modelSha256':'aa6cb8f5ef0a70399bdbf92eef566c26c6017ee0b131a424b65b5c757f1c81a2','rounds':len(history),'qaReplays':len(history),'realEUR':0,'certified':False,'scope':'bounded actual model feedback pilot, not continuous production or GLM 5.3'})
           PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cvp-glm-feedback
+          path: /tmp/cvp-director/feedback.json
+          retention-days: 7
+          if-no-files-found: error
+  audit:
+    needs: director
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      HOP: ${{ inputs.hop || '1' }}
+      PARENT: ${{ inputs.parent || '' }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cvp-glm-feedback
+          path: /tmp/cvp-audit
+      - name: Check actual model feedback receipt before successor
+        run: |
+          python3 - <<'PY'
+          import json,math,os,re
+          r=json.load(open('/tmp/cvp-audit/feedback.json'))
+          hop=int(os.environ['HOP']); rounds=6 if hop==1 else 3
+          assert r['run']==os.environ['GITHUB_RUN_ID'] and r['hop']==hop and r['parent']==os.environ['PARENT']
+          assert r['realEUR']==0 and r['certified'] is False and len(r['source'])==6
+          assert all(re.fullmatch('[a-f0-9]{64}',x) for x in r['source'].values())
+          h=r['history']; assert len(h)==rounds and len({x['action'] for x in h})==rounds and len({x['stateDigest'] for x in h})==rounds
+          allowed={f'{m}_{n}' for m in ('TREND','REVERSAL') for n in ((5,15,30) if hop==1 else (10,20,45))}
+          assert len(r['prior'])==(0 if hop==1 else 6)
+          for i,x in enumerate(h):
+              assert x['turn']==i and x['action'] in allowed and re.fullmatch('[a-f0-9]{64}',x['stateDigest'])
+              assert {q['symbol'] for q in x['qa']}=={'BTCUSDT','ETHUSDT','SOLUSDT'} and len(x['qa'])==3
+              assert all(0<=q['positive']<=q['closed'] and math.isfinite(q['netPct']) for q in x['qa'])
+          print('GLM_RECURSION_RECEIPT_PASS',hop,rounds,'paper-only; no promotion')
+          PY
+  successor:
+    needs: audit
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: read
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Dispatch one bounded model-directed successor
+        run: |
+          set -euo pipefail
+          gh workflow run public-glm-director.yml --repo "$GITHUB_REPOSITORY" --ref lab/public-prediction-controls -f hop=2 -f parent="$GITHUB_RUN_ID"
+          echo GLM_SUCCESSOR_DISPATCHED
