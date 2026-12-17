@@ -1,0 +1,104 @@
+name: OMEGA independent 3D Director contract QA
+on:
+  push:
+    branches: [public-feed-recursion-test]
+    paths: ['.github/workflows/cvp-independent-3d-directors-qa.yml']
+permissions:
+  contents: read
+jobs:
+  qualify:
+    if: github.repository == 'dvd2pe/actions-probe' && github.ref == 'refs/heads/public-feed-recursion-test' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: cvp-independent-3d-directors-qa
+      cancel-in-progress: false
+    environment: private-ledger-bridge
+    steps:
+      - name: Fetch exact pinned inputs through existing private bridge
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,hashlib,json,os,pathlib,urllib.request,urllib.parse
+          try:
+              c=json.loads(os.environ["BRIDGE_CONFIG"])
+              repo,ref,ledger=[c[k] for k in ("repo","ref","ledger")]
+              assert repo=="DavideIT/ai-operations-hub" and ref=="lab/cvp-finance" and ledger=="cvp-finance/GVP_STATUS.json"
+              root=ledger.rsplit("/",1)[0]+"/evidence/compute-relay/decentralized-omega-v1/"
+              d=pathlib.Path(os.environ["RUNNER_TEMP"])/"cvp-3d-qa";d.mkdir(mode=0o700)
+              h={"Authorization":"Bearer "+os.environ["BRIDGE_TOKEN"],"Accept":"application/vnd.github+json","User-Agent":"cvp-private-qa"}
+              def read(path):
+                  url="https://api.github.com/repos/"+repo+"/contents/"+urllib.parse.quote(root+path,safe="/")+"?ref="+urllib.parse.quote(ref,safe="")
+                  with urllib.request.urlopen(urllib.request.Request(url,headers=h),timeout=25) as f:q=json.load(f)
+                  raw=base64.b64decode(q["content"]);assert q["sha"]==hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest()
+                  return raw,q["sha"]
+              pins={
+                  "portfolio_director.py":("runtime-qualification/individual-3d/portfolio_director.py","5e018e9242f9be29a2b0aad294ba7d621af0e9f1"),
+                  "test_bound_3d.py":("runtime-qualification/individual-3d/test_bound_3d.py","e809bd064522f46ae732d6aa5a62ba8c530610cf"),
+                  "gta-ledger.json":("instances/gta/ledger.json","a1287cfb90728f60ca8d84b61581a1611e038844"),
+                  "gta-steering.json":("instances/gta/steering.json","9b0ce82271c976f05bc337b14aa146c01f18250e"),
+                  "games-3d-ledger.json":("instances/games-3d/ledger.json","2a415d4261ca3eae3b0ece311c5a83212c75eb61"),
+                  "games-3d-steering.json":("instances/games-3d/steering.json","c6c3c42599371ed4a968a2aa91e5919e4ed219e8")}
+              for dest,(src,expected) in pins.items():
+                  raw,actual=read(src);assert actual==expected
+                  (d/dest).write_bytes(raw)
+              print("CVP_3D_QA_PINS_PASS")
+          except Exception:raise SystemExit("CVP_3D_QA_INPUT_BLOCKED") from None
+          PY
+      - name: Execute module and bound checkpoint tests without credentials
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json,os,pathlib,subprocess
+          d=pathlib.Path(os.environ["RUNNER_TEMP"])/"cvp-3d-qa"
+          env={"PATH":os.environ["PATH"],"HOME":str(d),"PYTHONNOUSERSITE":"1"}
+          script="import sys,json,unittest;sys.path.insert(0,'.');import portfolio_director as p;r=unittest.TextTestRunner(verbosity=0).run(unittest.defaultTestLoader.loadTestsFromModule(p));assert r.wasSuccessful();open('module-result.json','w').write(json.dumps({'testsRun':r.testsRun,'passed':r.testsRun},sort_keys=True))"
+          bound="import sys,runpy;sys.path.insert(0,'.');runpy.run_path('test_bound_3d.py',run_name='__main__')"
+          for cmd in (script,bound):
+              q=subprocess.run(["python3","-I","-c",cmd],cwd=d,env=env,capture_output=True,timeout=35)
+              if q.returncode:raise SystemExit("CVP_3D_QA_TEST_FAILED")
+          assert json.loads((d/"module-result.json").read_text())=={"testsRun":28,"passed":28}
+          assert json.loads((d/"bound-result.json").read_text())=={"testsRun":6,"passed":6,"modelCalls":0,"dispatch":False}
+          print("CVP_3D_QA_MODULE_28_BOUND_6_PASS")
+          PY
+      - name: Replay in a new process and persist private audit only
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,json,os,pathlib,subprocess,urllib.request,urllib.parse,urllib.error,time,hashlib
+          try:
+              d=pathlib.Path(os.environ["RUNNER_TEMP"])/"cvp-3d-qa"
+              env={"PATH":os.environ["PATH"],"HOME":str(d),"PYTHONNOUSERSITE":"1"}
+              before=(d/"bound-result.json").read_bytes()
+              cmd="import sys,runpy;sys.path.insert(0,'.');runpy.run_path('test_bound_3d.py',run_name='__main__')"
+              assert subprocess.run(["python3","-I","-c",cmd],cwd=d,env=env,capture_output=True,timeout=35).returncode==0
+              assert before==(d/"bound-result.json").read_bytes()
+              c=json.loads(os.environ["BRIDGE_CONFIG"]);repo,ref,ledger=[c[k] for k in ("repo","ref","ledger")]
+              assert repo=="DavideIT/ai-operations-hub" and ref=="lab/cvp-finance" and ledger=="cvp-finance/GVP_STATUS.json"
+              root=ledger.rsplit("/",1)[0]+"/evidence/compute-relay/decentralized-omega-v1/runtime-qualification/individual-3d/"
+              receipt={"schema":"CVP_OMEGA_INDEPENDENT_3D_QA_V1","run":os.environ["GITHUB_RUN_ID"],"commit":os.environ["GITHUB_SHA"],"scope":"SHADOW_CONTRACT_AND_MOCK_INFERENCE_ONLY","module":json.loads((d/"module-result.json").read_text()),"bound":json.loads(before),"replayEqual":True,"sourceBlob":"5e018e9242f9be29a2b0aad294ba7d621af0e9f1","gtaLedgerBlob":"a1287cfb90728f60ca8d84b61581a1611e038844","games3dLedgerBlob":"2a415d4261ca3eae3b0ece311c5a83212c75eb61","modelCalls":0,"gpuStarted":False,"productionDispatch":False,"certified":False}
+              raw=json.dumps(receipt,sort_keys=True,allow_nan=False).encode()
+              url="https://api.github.com/repos/"+repo+"/contents/"+urllib.parse.quote(root+"audit-"+receipt["run"]+".json",safe="/")
+              h={"Authorization":"Bearer "+os.environ["BRIDGE_TOKEN"],"Accept":"application/vnd.github+json","User-Agent":"cvp-private-qa"}
+              body={"message":"[skip ci] Independent 3D Director contract QA receipt","branch":ref,"content":base64.b64encode(raw).decode()}
+              for i in range(5):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url,data=json.dumps(body).encode(),headers=h,method="PUT"),timeout=25) as f:json.load(f)
+                      break
+                  except urllib.error.HTTPError as e:
+                      if e.code not in (409,422):raise
+                      time.sleep(.5*(i+1))
+              with urllib.request.urlopen(urllib.request.Request(url+"?ref="+urllib.parse.quote(ref,safe=""),headers=h),timeout=25) as f:q=json.load(f)
+              assert base64.b64decode(q["content"])==raw
+              print("CVP_3D_QA_PRIVATE_RECEIPT_VERIFIED")
+          except Exception:raise SystemExit("CVP_3D_QA_PERSIST_BLOCKED") from None
+          PY
+      - name: Remove private transient files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/cvp-3d-qa"
