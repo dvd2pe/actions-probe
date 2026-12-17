@@ -41,6 +41,7 @@ jobs:
         env:
           BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
           BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           python3 - <<'PY'
           import os, sys, json, re, time, math, base64, datetime, hashlib, urllib.request, urllib.parse, urllib.error, email.utils, concurrent.futures
@@ -133,6 +134,50 @@ jobs:
           if steering['paused']:
               print('OMEGA_FINANCE_PAUSED_BEFORE_FREEZE');sys.exit(0)
           omega_authority=dict(schema='CVP_OMEGA_FINANCE_EXECUTOR_RECEIPT_V1',project='finance',epoch=1,authorityBlob=authority_blob,steeringBlob=steering_blob,steeringRevision=steering['revision'],scope='DELEGATED_PAPER_ONLY',realEUR=0,certified=False)
+          # BEGIN OMEGA_PAPER_HOP_LEASE_V1
+          lease_path=omega_root+'leases/paper-hop-'+hop+'.json'
+          def optional_get(path):
+              try:return get(path)
+              except urllib.error.HTTPError as ex:
+                  if ex.code==404:return None,None
+                  raise
+          def public_run(runid):
+              assert re.fullmatch('[0-9]{1,20}',runid)
+              url='https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/runs/'+runid
+              req=urllib.request.Request(url,headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Accept':'application/vnd.github+json','User-Agent':'omega-paper-lease'})
+              with urllib.request.urlopen(req,timeout=12) as res:return json.load(res)
+          def lease_record():
+              return dict(schema='OMEGA_FINANCE_PAPER_HOP_LEASE_V1',project='finance',epoch=1,owner=rid,hop=int(hop),parent=parent or None,attempt=attempt,recovery=int(os.environ.get('RECOVERY','0')),authorityBlob=authority_blob,steeringBlob=steering_blob,scope='DELEGATED_PAPER_ONLY',realEUR=0,certified=False)
+          try:
+              assert attempt=='1'
+              lease=lease_record();old_blob,old=optional_get(lease_path)
+              if old is not None and old!=lease:
+                  assert old['schema']==lease['schema'] and old['project']=='finance' and old['epoch']==1 and old['hop']==int(hop) and old['parent']==lease['parent'] and old['realEUR']==0 and old['certified'] is False
+                  assert old['attempt']=='1' and lease['recovery']==old['recovery']+1 and lease['recovery']<=2
+                  previous=public_run(old['owner'])
+                  assert previous['status']=='completed' and previous['conclusion']=='failure' and previous['run_attempt']==1
+                  assert previous['head_repository']['full_name']==os.environ['GITHUB_REPOSITORY'] and previous['head_branch']=='public-feed-recursion-test' and previous['path']=='.github/workflows/public-paper-recursion.yml'
+                  # Never replace a claim with frozen or settled evidence.
+                  assert optional_get(root+'hosted-paper-'+old['owner']+'-1.json')==(None,None)
+              lease_blob=old_blob if old==lease else put(lease_path,lease,old_blob)
+              assert get(lease_path)==(lease_blob,lease)
+              _,latest=get(ledger)
+              assert valid_state(latest) and not stopped(latest)
+              if hop!='1':
+                  prev=latest.get('poll',{}).get('hostedPaperBatch',{})
+                  assert prev.get('runId')==parent and prev.get('hop')==int(hop)-1
+          except (urllib.error.URLError,TimeoutError):
+              fail('OMEGA_AUTHORITY_TRANSPORT_RETRY')
+          except Exception:
+              fail('OMEGA_PAPER_LEASE_REJECTED')
+          def verify_lease():
+              assert get(lease_path)==(lease_blob,lease)
+          def verify_parent(s):
+              if hop!='1':
+                  prev=s.get('poll',{}).get('hostedPaperBatch',{})
+                  assert prev.get('runId')==parent and prev.get('hop')==int(hop)-1
+          # END OMEGA_PAPER_HOP_LEASE_V1
+          print('OMEGA_FINANCE_HOP_LEASE_PASS')
           print('OMEGA_FINANCE_AUTHORITY_PASS')
           print('PAPER_PREFLIGHT_OK')
           def market(path,timeout=1.5):
@@ -404,6 +449,7 @@ jobs:
           with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex: entries=list(ex.map(entry,pairs))
           row={'schema':'HOSTED_PAPER_BATCH_V1','status':'FROZEN','mode':'PAPER_ONLY','runId':rid,'attempt':attempt,'hop':int(hop),'parent':parent or None,'horizonSeconds':horizon,'ledgerSha':ledger_sha,'frozenAt':now(),'feePerSide':fee,'slippagePerSide':slip,'realEUR':0,'officialEURUnchanged':True,'entries':entries,'limits':'Exploratory challengers only, no winner certification, no real fills, no additive PNL.'}
           row['omegaAuthority']=omega_authority
+          row['omegaLease']=dict(record=lease,blob=lease_blob,path='leases/paper-hop-'+hop+'.json')
           row['omegaDecisionStatus']=omega_decision_status
           if omega_decision is not None:row['omegaDecision']=omega_decision
           row['adaptiveResearch']={'protocol':research_protocol,'selected':selected_research,'horizonSeconds':horizon,'counts':counts,'syntheticChecksPassed':research_checks_passed,'selection':'LEAST_OBSERVED_WITHIN_HORIZON','noPromotion':True,'status':'FROZEN'}
@@ -411,7 +457,8 @@ jobs:
           row['feeScenarios']=fee_scenarios
           row['challengerProtocol']={'id':'COST_DEPTH_V2_FIXED','syntheticChecksPassed':challenger_checks,'controlSlots':4,'challengerSlots':4,'gateFeeHypothetical':.0005,'extraBidMoveBuffer':.0005,'noPromotion':True}
           row['researchPlan']={'walletSlots':4,'challengerSlots':4,'walletLookbackHours':24,'winnerQualification':'Requires conservative flat-to-flat reconstruction, duration, funding completeness and out-of-sample replication; not certified.'}
-          try: frozen_sha=put(p,row)
+          try:
+              verify_lease();frozen_sha=put(p,row)
           except Exception as e:fail('FREEZE_PERSISTENCE_FAILED_'+err(e))
           if any(x['ok'] and now()>=x['deadline'] for x in entries):fail('FREEZE_TOO_LATE_FOR_SETTLEMENT')
           print('COHORT_FROZEN_PRIVATE')
@@ -688,12 +735,13 @@ jobs:
           row['goalProgress']['checks']=goal_checks
           try:
               if len(encode(row))>350000:fail('SETTLEMENT_MANIFEST_OVERSIZE')
-              put(p,row,frozen_sha)
+              verify_lease();put(p,row,frozen_sha)
           except Exception as e:fail('SETTLEMENT_EVIDENCE_FAILED_'+err(e))
           for retry in range(5):
               try:
                   sha,s=get(ledger)
                   if not valid_state(s):fail('LEDGER_CHANGED')
+                  verify_lease();verify_parent(s)
                   s['poll']['hostedPaperBatch']={'runId':rid,'hop':int(hop),'evidence':p,'summary':row['summary'],'at':stamp(now()),'horizonSeconds':horizon}
                   s['poll']['adaptiveAudit']={'protocol':row['adaptiveAudit']['protocol'],'hop':int(hop),'evidence':p,'lastFocus':focus,'nextFocus':row['adaptiveAudit']['nextFocus'],'validPairsInWindow':row['adaptiveAudit']['validPairsInWindow'],'expectedPairsInWindow':row['adaptiveAudit']['expectedPairsInWindow'],'economicEtaSeconds':None}
                   s['poll']['adaptiveResearch']={'protocol':research_protocol,'hop':int(hop),'evidence':p,'selected':selected_research,'horizonSeconds':horizon,'nextSelectionForSameHorizon':row['adaptiveResearch']['nextSelectionForSameHorizon'],'noPromotion':True}
@@ -706,6 +754,7 @@ jobs:
               except Exception as e:
                   if retry==4:fail('SETTLEMENT_LEDGER_FAILED_'+err(e))
                   time.sleep(2**retry)
+          print('OMEGA_FINANCE_HOP_LEASE_SETTLED')
           print('PAPER_BATCH_SETTLED_PRIVATE')
           print('WALLET_SHARDS_REUSED',sum(w['incrementalAudit']['reusedShards'] for w in row['winnerResearch']))
           print('VALID_PUBLIC_PAIRS',len(valid),'MODELED_CLOSES',len(closed))
