@@ -1,0 +1,64 @@
+name: CVP GLM automatic pilot receipt audit
+on:
+  workflow_run:
+    workflows: ['CVP GLM CPU director actual market pilot']
+    types: [completed]
+    branches: [lab/public-prediction-controls]
+  push:
+    branches: [main]
+    paths: ['.github/workflows/glm-finance-pilot-receipt-audit.yml']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  audit:
+    if: github.repository == 'dvd2pe/actions-probe'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      GH_TOKEN: ${{ github.token }}
+      EVENT_RUN_ID: ${{ github.event.workflow_run.id }}
+    steps:
+      - name: Audit exact pilot receipt, never execute upstream content
+        run: |
+          set -euo pipefail
+          rid=49958768480
+          if [[ -n "$EVENT_RUN_ID" && "$EVENT_RUN_ID" != "$rid" ]]; then echo "Unqualified pilot revision; no action"; exit 0; fi
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$rid" > /tmp/run.json
+          python3 - <<'PY'
+          import json,os
+          r=json.load(open('/tmp/run.json'))
+          assert r['id']==49958768480 and r['head_sha']=='24a1f61daa66bc453a0a266dac24261a9af08996'
+          assert r['head_branch']=='lab/public-prediction-controls' and r['event']=='push'
+          assert r['head_repository']['full_name']==os.environ['GITHUB_REPOSITORY']
+          print('PILOT_STATUS',r['status'],r['conclusion'])
+          if r['status']!='completed':
+              open('/tmp/notready','w').close()
+          elif r['conclusion']!='success':
+              raise SystemExit('PILOT_FAILED_NO_PROMOTION')
+          PY
+          if [[ -f /tmp/notready ]]; then echo "Pilot active; completion event owns the subsequent audit" >> "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          gh run view "$rid" --repo "$GITHUB_REPOSITORY" --log > /tmp/pilot.log
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json,math
+          lines=open('/tmp/pilot.log').readlines()
+          def rows(tag):
+              out=[]
+              for line in lines:
+                  if tag+' {' not in line: continue
+                  try: out.append(json.JSONDecoder().raw_decode(line.split(tag+' ',1)[1])[0])
+                  except (ValueError,TypeError): pass
+              return out
+          d=rows('DIRECTOR_DATA'); f=rows('DIRECTOR_FROZEN'); q=rows('DIRECTOR_QA'); done=rows('DIRECTOR_DONE')
+          assert len(d)==len(done)==1 and len(f)==len(q)==3
+          assert d[0]['rows']==8640 and len(d[0]['hashes'])==6
+          assert done[0]['rounds']==done[0]['qaReplays']==3 and done[0]['realEUR']==0 and done[0]['certified'] is False
+          assert done[0]['model']=='GLM-4-9B-Chat-Q4_K_M'
+          assert done[0]['modelSha256']=='aa6cb8f5ef0a70399bdbf92eef566c26c6017ee0b131a424b65b5c757f1c81a2'
+          assert len({x['action'] for x in f})==len({x['stateDigest'] for x in f})==3
+          for i,(a,b) in enumerate(zip(f,q)):
+              assert a['turn']==b['turn']==i and a['stateDigest']==b['stateDigest'] and a['action']==b['action'] and a['source']=='GLM_CPU_ACTUAL' and a['action'] in a['eligible']
+              assert {x['symbol'] for x in b['qa']}=={'BTCUSDT','ETHUSDT','SOLUSDT'}
+              assert all(0<=x['positive']<=x['closed'] and math.isfinite(x['netPct']) for x in b['qa'])
+          print('CVP_GLM_PILOT_RECEIPT_AUDITED',json.dumps({'source_run':49958768480,'rounds':3,'historical_rows':8640,'prospective_certification':False,'production_autonomy':False,'scope':'receipt consistency only'}))
+          PY
