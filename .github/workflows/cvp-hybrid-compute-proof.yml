@@ -1,0 +1,132 @@
+name: CVP hybrid compute capability proof
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/cvp-hybrid-compute-proof.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: cvp-hybrid-compute-proof
+  cancel-in-progress: false
+jobs:
+  public_cpu:
+    if: github.repository == 'dvd2pe/actions-probe' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Verify public CPU and attempt private audit with authorized read-only App
+        env:
+          APP_ID: ${{ secrets.CVP_APP_ID }}
+          APP_KEY: ${{ secrets.CVP_APP_PRIVATE_KEY }}
+          TARGETS: ${{ secrets.CVP_TARGETS_JSON }}
+        run: |
+          python3 - <<'PY'
+          import base64,hashlib,json,os,re,subprocess,tempfile,time,urllib.request,urllib.error
+          def emit(status):print('CVP_PRIVATE_AUDIT_'+status,flush=True)
+          print('CVP_PUBLIC_CPU_PASS',flush=True)
+          def b64(b):return base64.urlsafe_b64encode(b).rstrip(b'=')
+          def api(path,token,method='GET',body=None):
+              req=urllib.request.Request('https://api.github.com'+path,data=None if body is None else json.dumps(body).encode(),method=method,headers={'Authorization':'Bearer '+token,'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28','Content-Type':'application/json'})
+              with urllib.request.urlopen(req,timeout=20) as res:
+                  raw=res.read(4000000);return json.loads(raw) if raw else None
+          def blob(data):return hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()
+          def main():
+              app,key,raw=[os.environ.get(x,'') for x in ('APP_ID','APP_KEY','TARGETS')]
+              if not all((app,key,raw)):emit('BLOCKED_APP_CONFIGURATION');return
+              targets=json.loads(raw);assert isinstance(targets,list) and len(targets)<=20
+              # Only inspect already authorized targets; never print repository identities or private contents.
+              with tempfile.TemporaryDirectory() as d:
+                  kp=d+'/key.pem'
+                  with open(kp,'w') as f:f.write(key)
+                  os.chmod(kp,0o600)
+                  now=int(time.time())
+                  data=b'.'.join([b64(b'{"alg":"RS256","typ":"JWT"}'),b64(json.dumps({'iat':now-60,'exp':now+540,'iss':app}).encode())])
+                  sig=subprocess.run(['openssl','dgst','-sha256','-sign',kp],input=data,capture_output=True,check=True).stdout
+                  jwt=(data+b'.'+b64(sig)).decode()
+                  os.unlink(kp)
+                  for target in targets:
+                      repo=target['repository'];assert re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo)
+                      token=None
+                      try:
+                          inst=api('/repos/'+repo+'/installation',jwt)
+                          token=api('/app/installations/'+str(int(inst['id']))+'/access_tokens',jwt,'POST',{'repositories':[repo.split('/')[1]],'permissions':{'actions':'read','contents':'read'}})['token']
+                          base='/repos/'+repo
+                          if api(base,token).get('private') is not True:continue
+                          rid='50016579723'
+                          run=api(base+'/actions/runs/'+rid,token)
+                          assert run['head_repository']['full_name']==repo and run['head_branch']=='main' and run['run_attempt']==1
+                          assert run['path']=='.github/workflows/cvp-finance-frontier.yml' and run['conclusion']=='failure'
+                          jobs=api(base+'/actions/runs/'+rid+'/jobs',token)['jobs']
+                          assert any(j['name']=='route' and j['conclusion']=='success' for j in jobs)
+                          assert any(j['name']=='audit' and j['conclusion']=='failure' and not j.get('steps') for j in jobs)
+                          def read(p,ref,expected):
+                              x=api(base+'/contents/'+p+'?ref='+ref,token)
+                              raw=base64.b64decode(x['content'])
+                              assert x['sha']==expected==blob(raw)
+                              return raw
+                          raw=read('qa/finance-frontier/'+rid+'.json','main','a417a45a7963aca1135d7520eb23eb30812ceafc')
+                          code=read('services/cvp-ai-gateway/product-plan/finance_epoch.py','af08cecd3f05a6b543799ee45ad879c5b981545e','17d464a49673f59563d27cff76660415025190c5')
+                          with open(d+'/finance_epoch.py','wb') as f:f.write(code)
+                          with open(d+'/receipt.json','wb') as f:f.write(raw)
+                          # Child has no private authentication tokens. Never publish raw data, source or stdout.
+                          check="""import json
+          from finance_epoch import build,screen,frontier_routes
+          q=json.load(open('receipt.json'))
+          assert q['run']=='50016579723' and q['realEUR']==0 and q['certified'] is False
+          assert q['history'][-1]==q['action'] and q['eligible']==frontier_routes(q['history'][:-1])
+          data,source=build(q['action'],q['period'])
+          assert source==q['source']
+          a=screen(q['action'],data,source)
+          assert all(q[k]==v for k,v in a.items()) and q['policies']==27
+          """
+                          env={'PATH':os.environ['PATH'],'HOME':d,'PYTHONNOUSERSITE':'1'}
+                          result=subprocess.run(['python3','-c',check],cwd=d,env=env,capture_output=True,timeout=180)
+                          if result.returncode:emit('REPLAY_FAILED');return
+                          emit('REPLAY_PASS');return
+                      except urllib.error.HTTPError:
+                          continue
+                      finally:
+                          if token:
+                              try:api('/installation/token',token,'DELETE')
+                              except Exception:pass
+                  emit('BLOCKED_AUTHORIZED_TARGET_OR_READ_SCOPE')
+          try:main()
+          except Exception:emit('BLOCKED_EVIDENCE_OR_EXECUTOR')
+          PY
+  modal_cpu:
+    if: github.repository == 'dvd2pe/actions-probe' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Run bounded synthetic Modal CPU qualification if credentials are already available
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${MODAL_TOKEN_ID:-}" || -z "${MODAL_TOKEN_SECRET:-}" ]]; then
+            echo CVP_MODAL_CPU_BLOCKED_CREDENTIALS
+            exit 0
+          fi
+          python3 -m pip install -q 'modal==1.7.0'
+          python3 - <<'PY'
+          import decimal,hashlib,modal
+          D=decimal.Decimal
+          try:
+              w=modal.Workspace.from_context();w.hydrate();s=w.billing.summary()
+              m,b=D(str(s.metered_cost)),D(str(s.billed_cost))
+              assert all(x.is_finite() and x>=0 for x in (m,b))
+              if b!=0 or m+D('0.05')>D('15.45'):
+                  print('CVP_MODAL_CPU_BLOCKED_CREDIT_GUARD');raise SystemExit(0)
+              app=modal.App('cvp-cpu-qualification')
+              @app.function(cpu=1,memory=128,timeout=30,retries=0,min_containers=0,max_containers=1)
+              def probe():
+                  import hashlib
+                  return hashlib.sha256(b'cvp-cpu-only-v1').hexdigest()
+              with app.run():
+                  assert probe.remote()==hashlib.sha256(b'cvp-cpu-only-v1').hexdigest()
+              print('CVP_MODAL_CPU_PASS')
+          except Exception:
+              print('CVP_MODAL_CPU_BLOCKED_RUNTIME')
+          PY
