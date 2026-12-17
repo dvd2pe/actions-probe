@@ -1,0 +1,158 @@
+name: OMEGA Finance delegated reconciliation
+on:
+  push:
+    branches: [public-feed-recursion-test]
+    paths: ['.github/workflows/cvp-omega-finance-reconcile.yml']
+  workflow_dispatch:
+  workflow_run:
+    workflows: ['CVP recursive public-market paper research','CVP renewable private finance CPU']
+    types: [completed]
+    branches: [public-feed-recursion-test]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: omega-finance-reconciliation
+  cancel-in-progress: false
+jobs:
+  wake:
+    if: github.repository == 'dvd2pe/actions-probe' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_run' && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Wake Finance-only reconciliation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run cvp-omega-finance-reconcile.yml --repo "$GITHUB_REPOSITORY" --ref public-feed-recursion-test
+  reconcile:
+    if: github.repository == 'dvd2pe/actions-probe' && github.ref == 'refs/heads/public-feed-recursion-test' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    environment: private-ledger-bridge
+    steps:
+      - name: Read pinned controller and actual private evidence
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,datetime as dt,hashlib,json,os,pathlib,re,urllib.request,urllib.parse,urllib.error
+          try:
+              token=os.environ['BRIDGE_TOKEN'];cfg=json.loads(os.environ['BRIDGE_CONFIG'])
+              repo,ref,ledger=[cfg[k] for k in ('repo','ref','ledger')]
+              assert re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ref)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ledger) and not ledger.startswith('/') and '..' not in ledger.split('/') and ledger.endswith('/GVP_STATUS.json')
+              def api(repo,p,t=None):
+                  h={'Accept':'application/vnd.github+json','User-Agent':'omega-finance-reconciler'}
+                  if t:h['Authorization']='Bearer '+t
+                  with urllib.request.urlopen(urllib.request.Request('https://api.github.com/repos/'+repo+p,headers=h),timeout=20) as res:return json.load(res)
+              assert api(repo,'',token)['private'] is True
+              root=ledger.rsplit('/',1)[0]+'/';omega=root+'evidence/compute-relay/decentralized-omega-v1/';inst=omega+'instances/finance/'
+              relay=root+'evidence/compute-relay/frontier-50016579723/'
+              d=pathlib.Path(os.environ['RUNNER_TEMP'])/'omega-finance';d.mkdir(mode=0o700)
+              def raw(p,optional=False):
+                  try:x=api(repo,'/contents/'+urllib.parse.quote(p,safe='/')+'?ref='+urllib.parse.quote(ref,safe=''),token)
+                  except urllib.error.HTTPError as ex:
+                      if optional and ex.code==404:return None,None
+                      raise
+                  r=base64.b64decode(x['content'])
+                  assert len(r)<4000000 and x['sha']==hashlib.sha1(b'blob '+str(len(r)).encode()+b'\0'+r).hexdigest()
+                  return x['sha'],r
+              def load(p,optional=False):
+                  sha,r=raw(p,optional);return sha,json.loads(r) if r is not None else None
+              for path,name,expected in [(omega+'decentralized_supervisor.py','decentralized_supervisor.py','a793b8a943e2439561572f6cc09f9141662caaa9'),(inst+'finance_reconciler.py','finance_reconciler.py','adc0dc60ec3376ce0b28c7b79d6a1c42c3ccd016')]:
+                  sha,r=raw(path);assert sha==expected;(d/name).write_bytes(r)
+              sh,shadow=load(inst+'ledger.json');st,steering=load(inst+'steering.json');old,prior=load(inst+'operational-ledger.json',True)
+              mb,market=load(ledger);rb,research=load(relay+'renewal-state.json');pb,proof=load(relay+'one-shot-ten-batch-proof.json')
+              assert proof['tenBatchProof'] is True and len(proof['chain'])>=10
+              pub='dvd2pe/universal-ai-game-studio';src=api(pub,'/contents/public-research/priority.json?ref=main')
+              priority=json.loads(base64.b64decode(src['content']))
+              rid=priority['sourceRun'];assert re.fullmatch('[0-9]{1,20}',rid)
+              run=api(pub,'/actions/runs/'+rid)
+              assert run['conclusion']=='success' and run['head_repository']['full_name']==pub and run['head_sha']==priority['sourceCommit'] and run['run_attempt']==1
+              assert run['path']=='.github/workflows/cvp-public-model-priority.yml'
+              assert api(pub,'/contents/'+run['path']+'?ref='+run['head_sha'])['sha']==priority['sourceWorkflowBlob']=='d24632cc1f9bb6aac81f3dc78ccc563ec09fc313'
+              chain=list(prior['chain']) if prior else []
+              target=chain[-1]['run'] if chain else '50051016961'
+              hop=market['poll']['hostedPaperBatch']['hop'];rid=market['poll']['hostedPaperBatch']['runId']
+              tail=[];seen=set();pub=os.environ['GITHUB_REPOSITORY'];gh=os.environ['GH_TOKEN']
+              for _ in range(32):
+                  if rid==target:break
+                  assert re.fullmatch('[0-9]{1,20}',rid) and rid not in seen;seen.add(rid)
+                  sha,q=load(root+'evidence/recursive/hosted-paper-'+rid+'-1.json')
+                  assert q['runId']==rid and q['hop']==hop and q['status']=='SETTLED' and q['mode']=='PAPER_ONLY' and q['realEUR']==0 and q['officialEURUnchanged'] is True
+                  assert q['settledAt']>=q['frozenAt'] and q['attempt']=='1'
+                  run=api(pub,'/actions/runs/'+rid,gh)
+                  assert run['head_repository']['full_name']==pub and run['head_branch']=='public-feed-recursion-test' and run['path']=='.github/workflows/public-paper-recursion.yml' and run['run_attempt']==1
+                  if run['status']!='completed':
+                      assert not tail
+                  else:
+                      assert run['conclusion']=='success'
+                      jobs=api(pub,'/actions/runs/'+rid+'/jobs',gh)['jobs']
+                      assert any(j['name']=='research' and j['conclusion']=='success' for j in jobs)
+                      tail.append(dict(hop=hop,run=rid,parent=q['parent'],blob=sha,realEUR=0,status='SETTLED',workflowSuccess=True,scope='EXISTING_OWNER_PAPER_NOT_ECONOMIC_CERTIFICATION'))
+                  rid=q['parent'];hop-=1
+              assert rid==target
+              tail.reverse();chain+=tail
+              data=dict(shadow=shadow,steering=steering,prior=prior,market=market,research=research,proof=proof,chain=chain,priority=priority,now=dt.datetime.now(dt.timezone.utc).isoformat())
+              (d/'input.json').write_text(json.dumps(data,allow_nan=False))
+              (d/'meta.json').write_text(json.dumps(dict(shadow=sh,steering=st,prior=old,market=mb,research=rb,proof=pb)))
+              print('OMEGA_FINANCE_INPUTS_VERIFIED')
+          except Exception:raise SystemExit('OMEGA_FINANCE_INPUTS_BLOCKED') from None
+          PY
+      - name: Reconcile and independently replay in a credential-free process
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os,pathlib,subprocess
+          d=pathlib.Path(os.environ['RUNNER_TEMP'])/'omega-finance'
+          env={'PATH':os.environ['PATH'],'HOME':str(d)}
+          def run(code):
+              p=subprocess.run(['python3','-I','-c',code],cwd=d,env=env,capture_output=True,timeout=60)
+              if p.returncode:raise SystemExit('OMEGA_FINANCE_REPLAY_FAILED')
+          run("import sys,unittest;sys.path.insert(0,'.');import finance_reconciler as f;assert unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromModule(f)).wasSuccessful()")
+          run("import sys,json;sys.path.insert(0,'.');from finance_reconciler import reconcile;q=reconcile(**json.load(open('input.json')));open('result.json','w').write(json.dumps(q,sort_keys=True,allow_nan=False))")
+          run("import sys,json;sys.path.insert(0,'.');from finance_reconciler import reconcile;assert reconcile(**json.load(open('input.json')))==json.load(open('result.json'))")
+          print('OMEGA_FINANCE_REPLAY_PASS')
+          PY
+      - name: Persist reconciled Finance-only ledger without changing productive owners
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,json,os,pathlib,urllib.request,urllib.parse,urllib.error
+          try:
+              cfg=json.loads(os.environ['BRIDGE_CONFIG']);repo,ref,ledger=[cfg[k] for k in ('repo','ref','ledger')]
+              d=pathlib.Path(os.environ['RUNNER_TEMP'])/'omega-finance';m=json.loads((d/'meta.json').read_text());q=json.loads((d/'result.json').read_text())
+              assert q['project']=='finance' and q['realEUR']==0 and q['certified'] is False and q['mode']=='DELEGATED_RECONCILIATION_NO_NEW_DISPATCH'
+              assert q['instanceOwnedProductiveCycles']==0 and q['twentyInstanceOwnedCycles'] is False and len(q['gates'])==16
+              root=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/decentralized-omega-v1/instances/finance/'
+              h={'Authorization':'Bearer '+os.environ['BRIDGE_TOKEN'],'Accept':'application/vnd.github+json','User-Agent':'omega-finance-reconcile'}
+              def url(p):return 'https://api.github.com/repos/'+repo+'/contents/'+urllib.parse.quote(root+p,safe='/')
+              def get(p,optional=False):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url(p)+'?ref='+urllib.parse.quote(ref,safe='/'),headers=h),timeout=20) as res:return json.load(res)
+                  except urllib.error.HTTPError as ex:
+                      if optional and ex.code==404:return None
+                      raise
+              assert get('ledger.json')['sha']==m['shadow'] and get('steering.json')['sha']==m['steering']
+              old=get('operational-ledger.json',True);assert (old['sha'] if old else None)==m['prior']
+              q['reconciliationRun']=os.environ['GITHUB_RUN_ID'];q['sourceBlobs']=m
+              payload={'message':'[skip ci] reconcile individual Finance against productive evidence','branch':ref,'content':base64.b64encode(json.dumps(q,sort_keys=True,allow_nan=False).encode()).decode()}
+              if old:payload['sha']=old['sha']
+              with urllib.request.urlopen(urllib.request.Request(url('operational-ledger.json'),data=json.dumps(payload).encode(),method='PUT',headers=h),timeout=30) as res:assert res.status in (200,201)
+              assert json.loads(base64.b64decode(get('operational-ledger.json')['content']))==q
+              print('OMEGA_FINANCE_PRIVATE_LEDGER_VERIFIED')
+          except Exception:raise SystemExit('OMEGA_FINANCE_PERSIST_BLOCKED') from None
+          PY
+      - name: Remove private temporary inputs
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/omega-finance"
