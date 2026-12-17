@@ -1,8 +1,5 @@
 name: OMEGA Finance GLM hypothesis training
 on:
-  push:
-    branches: [public-feed-recursion-test]
-    paths: ['.github/workflows/cvp-omega-glm-hypothesis-training.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -45,7 +42,7 @@ jobs:
                   return x['sha'],r
               sb,s=raw('steering.json');s=json.loads(s);assert s['project']=='finance' and s['schema']=='CVP_PROJECT_STEERING_V1'
               ab,a=raw('authority.json');assert ab=='47262973ec9227e0e1c8d3e698c01cfb526fc9e0';a=json.loads(a);assert a['realEUR']==0 and a['paperOnly'] is True
-              old,_=raw('research/glm-training-202612-audit.json',True)
+              old,_=raw('research/glm-training-50078173335-audit.json',True)
               if s['paused'] or old:raise SystemExit('OMEGA_GLM_TRAINING_PAUSED_OR_ALREADY_AUDITED')
               sha,r=raw('glm_hypothesis_training_v1.py');assert sha=='32350f7ddf6112823a0e6f90854677f03beee57f';(d/'research.py').write_bytes(r)
               model_blob,model_raw=raw('research/glm-public-hypothesis-50078173335.json')
