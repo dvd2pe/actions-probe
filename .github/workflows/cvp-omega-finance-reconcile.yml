@@ -66,7 +66,7 @@ jobs:
                   return x['sha'],r
               def load(p,optional=False):
                   sha,r=raw(p,optional);return sha,json.loads(r) if r is not None else None
-              for path,name,expected in [(omega+'decentralized_supervisor.py','decentralized_supervisor.py','a793b8a943e2439561572f6cc09f9141662caaa9'),(inst+'finance_reconciler_v4.py','finance_reconciler.py','bb2a65718852a31c75cf0537b9da23915e44576a'),(inst+'timing_tournament_v1.py','timing_tournament.py','078b36c0abf4f241a70818d970eddb5fac7358ed'),(inst+'finance_decision_v1.py','finance_decision.py','4b582ff5cc73044d0f417067f7d7b580d4913466')]:
+              for path,name,expected in [(omega+'decentralized_supervisor.py','decentralized_supervisor.py','a793b8a943e2439561572f6cc09f9141662caaa9'),(inst+'finance_reconciler_v5.py','finance_reconciler.py','91570e05183bc2089193fcf4cf22376294bf99a8'),(inst+'wallclock_diagnostics_v1.py','wallclock_diagnostics.py','88b03727cc5e4f84fa2ff818d77620ebc94f2951'),(inst+'timing_tournament_v1.py','timing_tournament.py','078b36c0abf4f241a70818d970eddb5fac7358ed'),(inst+'finance_decision_v1.py','finance_decision.py','4b582ff5cc73044d0f417067f7d7b580d4913466')]:
                   sha,r=raw(path);assert sha==expected;(d/name).write_bytes(r)
               sh,shadow=load(inst+'ledger.json');st,steering=load(inst+'steering.json');old,prior=load(inst+'operational-ledger.json',True)
               mb,market=load(ledger);rb,research=load(relay+'renewal-state.json');pb,proof=load(relay+'one-shot-ten-batch-proof.json')
@@ -125,7 +125,16 @@ jobs:
                   rid=q['parent'];hop-=1
               assert rid==target
               tail.reverse();chain+=tail
-              data=dict(shadow=shadow,steering=steering,prior=prior,market=market,research=research,proof=proof,chain=chain,priority=priority,now=dt.datetime.now(dt.timezone.utc).isoformat(),newDecisionInputs=decision_inputs)
+              completed_times={}
+              old_times=prior.get('completionTimes',{}) if prior else {}
+              for v in [x for x in chain if x.get('authorityReceipt') is not None][-64:]:
+                  rid=v['run']
+                  if rid in old_times:completed_times[rid]=old_times[rid];continue
+                  run=api(pub,'/actions/runs/'+rid,gh)
+                  assert run['status']=='completed' and run['conclusion']=='success' and run['run_attempt']==1
+                  assert run['head_repository']['full_name']==pub and run['head_branch']=='public-feed-recursion-test' and run['path']=='.github/workflows/public-paper-recursion.yml'
+                  completed_times[rid]=dict(created=run['created_at'],completed=run['updated_at'])
+              data=dict(shadow=shadow,steering=steering,prior=prior,market=market,research=research,proof=proof,chain=chain,priority=priority,now=dt.datetime.now(dt.timezone.utc).isoformat(),newDecisionInputs=decision_inputs,completionTimes=completed_times)
               (d/'input.json').write_text(json.dumps(data,allow_nan=False))
               (d/'meta.json').write_text(json.dumps(dict(shadow=sh,steering=st,prior=old,market=mb,research=rb,proof=pb)))
               print('OMEGA_FINANCE_INPUTS_VERIFIED')
@@ -143,6 +152,7 @@ jobs:
               if p.returncode:raise SystemExit('OMEGA_FINANCE_REPLAY_FAILED')
           run("import sys,unittest;sys.path.insert(0,'.');import finance_reconciler as f;assert unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromModule(f)).wasSuccessful()")
           run("import sys,unittest;sys.path.insert(0,'.');import timing_tournament as t;assert unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromModule(t)).wasSuccessful()")
+          run("import sys,unittest;sys.path.insert(0,'.');import wallclock_diagnostics as t;assert unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromModule(t)).wasSuccessful()")
           run("import sys,json;sys.path.insert(0,'.');from finance_reconciler import reconcile;q=reconcile(**json.load(open('input.json')));open('result.json','w').write(json.dumps(q,sort_keys=True,allow_nan=False))")
           run("import sys,json;sys.path.insert(0,'.');from finance_reconciler import reconcile;assert reconcile(**json.load(open('input.json')))==json.load(open('result.json'))")
           print('OMEGA_FINANCE_REPLAY_PASS')
