@@ -49,7 +49,7 @@ jobs:
                       raise
                   r=base64.b64decode(x['content']);assert len(r)<4000000 and x['sha']==hashlib.sha1(b'blob '+str(len(r)).encode()+b'\0'+r).hexdigest()
                   return x['sha'],r
-              for name,local,pin in [('evolution_planner_v4.py','planner.py','e00cdebe8d62a42806cbaa85609a09f114ec5f3d'),('cpu_pool_tournament_v1.py','pool_tournament.py','74001f98be21c296776330a22874b46249befb07'),('glm_hypothesis_training_v1.py','research.py','32350f7ddf6112823a0e6f90854677f03beee57f'),('finance_decision_v1.py','decision.py','4b582ff5cc73044d0f417067f7d7b580d4913466')]:
+              for name,local,pin in [('evolution_planner_v5.py','planner.py','eedd36a46742a39da902464e8c694d21dcb7ed60'),('cpu_pool_tournament_v1.py','pool_tournament.py','74001f98be21c296776330a22874b46249befb07'),('glm_hypothesis_training_v1.py','research.py','32350f7ddf6112823a0e6f90854677f03beee57f'),('finance_decision_v1.py','decision.py','4b582ff5cc73044d0f417067f7d7b580d4913466')]:
                   sha,r=raw(name);assert sha==pin;(d/local).write_bytes(r)
               for name,local,pin in [('research/glm-public-hypothesis-50078173335.json','model-receipt.json','0478b41a445a180a1972e9762159c9ac549baac6'),('research/glm-training-50078638548.json','baseline-receipt.json','fa7da6015a68063b2b10a6ae24ef854f87e5eb0a'),('research/glm-training-50078173335-audit.json','baseline-audit.json','55a4b6c24ae9df90d269d69092c98884ba3000c8')]:
                   sha,r=raw(name);assert sha==pin;(d/local).write_bytes(r)
@@ -75,7 +75,7 @@ jobs:
           run(['planner.py','--test'])
           a=run(['planner.py'],data);assert a==run(['planner.py'],data)
           p=json.loads(a);selected=p['selected'];p['executed']=None
-          if selected and selected['task']!='REMOTE_AUTHORITY_QA':
+          if selected and selected['task'] not in ('REMOTE_AUTHORITY_QA','LIVE_LEASE_QA'):
               task=selected['task'];assert task in ('AUTHORITY_QA','DECISION_QA','EVOLUTION_POOL')
               try:
                   if task=='AUTHORITY_QA':
@@ -108,6 +108,52 @@ jobs:
           else:print('OMEGA_EVOLUTION_NO_READY_ACTION')
           (d/'output.json').write_text(json.dumps(p,sort_keys=True,allow_nan=False))
           print('OMEGA_EVOLUTION_PLAN_REPLAY_PASS')
+          PY
+      - name: Independently verify first reconciled production lease on fresh runner
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,hashlib,json,os,pathlib,re,urllib.request,urllib.parse
+          d=pathlib.Path(os.environ['RUNNER_TEMP'])/'omega-evolution';p=json.loads((d/'output.json').read_text())
+          if not p['selected'] or p['selected']['task']!='LIVE_LEASE_QA':raise SystemExit(0)
+          task='LIVE_LEASE_QA'
+          try:
+              cfg=json.loads(os.environ['BRIDGE_CONFIG']);repo,ref,ledger=[cfg[k] for k in ('repo','ref','ledger')]
+              assert re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',repo)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ref)
+              assert re.fullmatch(r'[A-Za-z0-9_./-]+',ledger) and not ledger.startswith('/') and '..' not in ledger.split('/') and ledger.endswith('/GVP_STATUS.json')
+              def api(r,path,t):
+                  req=urllib.request.Request('https://api.github.com/repos/'+r+path,headers={'Authorization':'Bearer '+t,'Accept':'application/vnd.github+json','User-Agent':'omega-live-lease-audit'})
+                  with urllib.request.urlopen(req,timeout=20) as res:return json.load(res)
+              assert api(repo,'',os.environ['BRIDGE_TOKEN'])['private'] is True
+              root=ledger.rsplit('/',1)[0]+'/';inst=root+'evidence/compute-relay/decentralized-omega-v1/instances/finance/'
+              def read(path):
+                  x=api(repo,'/contents/'+urllib.parse.quote(path,safe='/')+'?ref='+urllib.parse.quote(ref,safe=''),os.environ['BRIDGE_TOKEN'])
+                  raw=base64.b64decode(x['content']);assert x['sha']==hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
+                  return x['sha'],json.loads(raw)
+              source=json.loads((d/'input.json').read_text())['ledger']
+              v=next(x for x in source['chain'] if x.get('leaseReceipt'))
+              rid=v['run'];assert re.fullmatch('[0-9]{1,20}',rid)
+              l=v['leaseReceipt'];assert l['path']=='leases/paper-hop-'+str(v['hop'])+'.json'
+              sha,lease=read(inst+l['path']);assert sha==l['blob'] and lease==l['record']
+              b,q=read(root+'evidence/recursive/hosted-paper-'+rid+'-1.json')
+              assert b==v['blob'] and q['omegaLease']==l and q['omegaAuthority']==v['authorityReceipt'] and q['status']=='SETTLED' and q['realEUR']==0 and q['officialEURUnchanged'] is True
+              assert lease['owner']==rid and lease['hop']==v['hop'] and lease['parent']==v['parent'] and lease['scope']=='DELEGATED_PAPER_ONLY' and lease['certified'] is False
+              pub=os.environ['GITHUB_REPOSITORY'];gh=os.environ['GH_TOKEN']
+              run=api(pub,'/actions/runs/'+rid,gh)
+              assert run['status']=='completed' and run['conclusion']=='success' and run['run_attempt']==1 and run['head_repository']['full_name']==pub and run['head_branch']=='public-feed-recursion-test' and run['path']=='.github/workflows/public-paper-recursion.yml'
+              assert api(pub,'/contents/.github/workflows/public-paper-recursion.yml?ref='+run['head_sha'],gh)['sha']=='0c3cba13c14f719108869edc41c1e164deda4da1'
+              jobs=api(pub,'/actions/runs/'+rid+'/jobs',gh)['jobs'];assert any(j['name']=='research' and j['conclusion']=='success' for j in jobs)
+              p['history'][task]=dict(status='QA_PASS',receipt=dict(scope='FIRST_ACTUAL_DELEGATED_HOP_LEASE_VERIFIED',hop=v['hop'],run=rid,leaseBlob=sha,evidenceBlob=b,exclusiveAuthorityCertified=False,realEUR=0))
+              print('OMEGA_LIVE_LEASE_INDEPENDENT_PASS')
+          except Exception:
+              p['history'][task]=dict(status='QA_FAILED',receipt=dict(scope='LIVE_LEASE_AUDIT_FAILED_NO_PROMOTION'))
+              print('OMEGA_LIVE_LEASE_INDEPENDENT_FAILED')
+          p['executed']=task;(d/'output.json').write_text(json.dumps(p,sort_keys=True,allow_nan=False))
           PY
       - name: Run real isolated remote CAS and recovery qualification
         env:
