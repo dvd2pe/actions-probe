@@ -46,7 +46,7 @@ jobs:
           import os, sys, json, re, time, math, base64, datetime, hashlib, urllib.request, urllib.parse, urllib.error, email.utils, concurrent.futures
           def fail(code):
               print(code)
-              if code in ('FREEZE_PERSISTENCE_FAILED_HTTP_409','FREEZE_PERSISTENCE_FAILED_HTTP_429','FREEZE_PERSISTENCE_FAILED_HTTP_502','FREEZE_PERSISTENCE_FAILED_HTTP_503','FREEZE_PERSISTENCE_FAILED_HTTP_504','FREEZE_PERSISTENCE_FAILED_TimeoutError'):
+              if code in ('FREEZE_PERSISTENCE_FAILED_HTTP_409','FREEZE_PERSISTENCE_FAILED_HTTP_429','FREEZE_PERSISTENCE_FAILED_HTTP_502','FREEZE_PERSISTENCE_FAILED_HTTP_503','FREEZE_PERSISTENCE_FAILED_HTTP_504','FREEZE_PERSISTENCE_FAILED_TimeoutError','OMEGA_AUTHORITY_TRANSPORT_RETRY'):
                   with open(os.environ['GITHUB_OUTPUT'],'a') as out:out.write('retry_safe=yes\n')
               sys.exit(1)
           def now(): return int(time.time()*1000)
@@ -110,6 +110,30 @@ jobs:
                   _,proof=get(prev['evidence'])
                   if proof.get('runId')!=parent or proof.get('status')!='SETTLED':fail('PARENT_EVIDENCE_INVALID')
           except Exception:fail('PRIVATE_PREFLIGHT_FAILED')
+          # Finance-only authority, checked before any new paper cohort is frozen.
+          omega_root=ledger.rsplit('/',1)[0]+'/evidence/compute-relay/decentralized-omega-v1/instances/finance/'
+          try:
+              for retry in range(3):
+                  try:
+                      authority_blob,authority=get(omega_root+'authority.json')
+                      steering_blob,steering=get(omega_root+'steering.json')
+                      break
+                  except (urllib.error.URLError,TimeoutError):
+                      if retry==2:raise
+                      time.sleep(2**retry)
+          except (urllib.error.URLError,TimeoutError):
+              fail('OMEGA_AUTHORITY_TRANSPORT_RETRY')
+          assert authority_blob=='47262973ec9227e0e1c8d3e698c01cfb526fc9e0'
+          assert authority['schema']=='CVP_OMEGA_FINANCE_AUTHORITY_V1' and authority['project']=='finance' and authority['epoch']==1
+          assert authority['mode']=='DELEGATED_PENDING_QUALIFICATION' and authority['paperOnly'] is True and authority['realEUR']==0 and authority['certified'] is False
+          assert authority['newDispatchAuthority'] is False and os.environ['GITHUB_REPOSITORY']==authority['allowedRepository']
+          assert os.environ['GITHUB_REF']=='refs/heads/'+authority['allowedBranch']
+          assert '.github/workflows/public-paper-recursion.yml' in authority['executors']
+          assert steering['schema']=='CVP_PROJECT_STEERING_V1' and steering['project']=='finance' and type(steering['revision']) is int and steering['revision']>=1 and type(steering['paused']) is bool
+          if steering['paused']:
+              print('OMEGA_FINANCE_PAUSED_BEFORE_FREEZE');sys.exit(0)
+          omega_authority=dict(schema='CVP_OMEGA_FINANCE_EXECUTOR_RECEIPT_V1',project='finance',epoch=1,authorityBlob=authority_blob,steeringBlob=steering_blob,steeringRevision=steering['revision'],scope='DELEGATED_PAPER_ONLY',realEUR=0,certified=False)
+          print('OMEGA_FINANCE_AUTHORITY_PASS')
           print('PAPER_PREFLIGHT_OK')
           def market(path,timeout=1.5):
               started=now()
@@ -357,6 +381,7 @@ jobs:
               return out
           with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex: entries=list(ex.map(entry,pairs))
           row={'schema':'HOSTED_PAPER_BATCH_V1','status':'FROZEN','mode':'PAPER_ONLY','runId':rid,'attempt':attempt,'hop':int(hop),'parent':parent or None,'horizonSeconds':horizon,'ledgerSha':ledger_sha,'frozenAt':now(),'feePerSide':fee,'slippagePerSide':slip,'realEUR':0,'officialEURUnchanged':True,'entries':entries,'limits':'Exploratory challengers only, no winner certification, no real fills, no additive PNL.'}
+          row['omegaAuthority']=omega_authority
           row['adaptiveResearch']={'protocol':research_protocol,'selected':selected_research,'horizonSeconds':horizon,'counts':counts,'syntheticChecksPassed':research_checks_passed,'selection':'LEAST_OBSERVED_WITHIN_HORIZON','noPromotion':True,'status':'FROZEN'}
           row['supervisor']={'protocol':sup_protocol,'status':'FROZEN','selected':sup_selected,'horizonSeconds':horizon,'counts':sup_counts,'syntheticChecksPassed':sup_checks_passed,'mode':'PAPER_ONLY','realEUR':0,'extraBudgetEUR':0,'planner':'DETERMINISTIC_BOUNDED','noPromotion':True,'parentEvidence':proof.get('runId')}
           row['feeScenarios']=fee_scenarios
@@ -686,3 +711,9 @@ jobs:
           esac
           gh workflow run public-paper-recursion.yml --repo "$GITHUB_REPOSITORY" --ref public-feed-recursion-test -f hop="$HOP" -f parent="$PARENT" -f recovery="$next"
           echo CVP_BOUNDED_RECOVERY_DISPATCHED
+      - name: Notify individual Finance reconciliation without blocking production
+        if: always() && steps.paper.conclusion == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run cvp-omega-finance-reconcile.yml --repo "$GITHUB_REPOSITORY" --ref public-feed-recursion-test
