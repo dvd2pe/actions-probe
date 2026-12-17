@@ -412,3 +412,22 @@ jobs:
           [[ "$RECOVERY" =~ ^[0-2]$ ]] || exit 1
           if [[ "$RECOVERY" == 2 ]]; then echo CVP_RECOVERY_BUDGET_EXHAUSTED; exit 0; fi
           gh workflow run cvp-private-finance-renewal.yml --repo "$GITHUB_REPOSITORY" --ref public-feed-recursion-test -f recovery="$((RECOVERY+1))"
+  report:
+    needs: [audit, wake]
+    if: always() && needs.audit.result == 'success' && github.ref == 'refs/heads/public-feed-recursion-test'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: read
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      AGAIN: ${{ needs.audit.outputs.again }}
+    steps:
+      - name: Explicitly wake measured forecast and candidate observer
+        run: |
+          set -euo pipefail
+          gh workflow run cvp-adaptive-progress-monitor.yml --repo "$GITHUB_REPOSITORY" --ref public-feed-recursion-test
+          if [[ "$AGAIN" != true ]]; then
+            gh workflow run cvp-private-prospective.yml --repo "$GITHUB_REPOSITORY" --ref public-feed-recursion-test
+          fi
