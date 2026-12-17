@@ -18,7 +18,7 @@ jobs:
           python - <<'PY'
           import ast,math,pathlib,textwrap
           f=pathlib.Path('.github/workflows/public-paper-recursion.yml').read_text()
-          source=textwrap.dedent(f.split("          python - <<'PY'\n",1)[1].split("\n          PY\n",1)[0])
+          source=textwrap.dedent(f.split("          python3 - <<'PY'\n",1)[1].split("\n          PY\n",1)[0])
           tree=ast.parse(source)
           compile(tree,'workflow','exec')
           names={'sup_protocol','sup_families','sup_space'}
