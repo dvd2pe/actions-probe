@@ -70,7 +70,7 @@ jobs:
                   assert len(raw)<2000000 and x['sha']==hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
                   if dest:(d/dest).write_bytes(raw)
                   return x['sha']
-              hashes={'composition.py':('finance_epoch.py','bbb1b1159792b147c8bf080fcac68f6d6e3d2175'),'finance_goal_handoff.py':('finance_goal_handoff.py','a341c409a322a569d788166648cdce251d3aab2f'),'finance_prospective.py':('finance_prospective.py','5e3aec99636c81380531c65f416fe287739ee67c'),'finance_prospective_audit.py':('finance_prospective_audit.py','d422df040c05a1d1f4afbff03053ec2867b4e754'),'external_prospective.py':('external_prospective.py','897c5b7bf8d45f97b01b529bf3f8e89e2073eae3')}
+              hashes={'composition.py':('finance_epoch.py','bbb1b1159792b147c8bf080fcac68f6d6e3d2175'),'finance_goal_handoff.py':('finance_goal_handoff.py','a341c409a322a569d788166648cdce251d3aab2f'),'finance_prospective.py':('finance_prospective.py','5e3aec99636c81380531c65f416fe287739ee67c'),'finance_prospective_audit.py':('finance_prospective_audit.py','d422df040c05a1d1f4afbff03053ec2867b4e754'),'external_prospective_v2.py':('external_prospective.py','62abbbcf34023d119936eb931aa5d6bd95e9be3c')}
               for p,(name,sha) in hashes.items():assert fetch(p,name)==sha
               state_blob=fetch('renewal-state.json','renewal-state.json');control_blob=fetch('control.json','control.json')
               s=json.loads((d/'renewal-state.json').read_text());c=json.loads((d/'control.json').read_text())
@@ -164,11 +164,24 @@ jobs:
                   else:
                       raw=get(name);assert json.loads(base64.b64decode(raw['content']))==current
                       q=json.loads((d/'diagnostics.json').read_text());assert q['realEUR']==0 and q['certified'] is False and q['protocolDigest']==p['protocolDigest']
+                      diagnosticDigest=hashlib.sha256(json.dumps(q,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
                       q.update(auditRun=rid,observationBlob=raw['sha'])
                       ab=put(folder+'audit-'+rid+'.json',q)
                       assert get('control.json')['sha']==m['controlBlob']
                       put(folder+'latest.json',dict(run=rid,observationBlob=raw['sha'],auditBlob=ab,certified=False,realEUR=0),m['pointerBlob'])
                       print('CVP_PROSPECTIVE_INDEPENDENT_AUDIT_PERSISTED')
+                      if (d/'retirement.json').exists():
+                          n=json.loads((d/'retirement.json').read_text());old=json.loads((d/'renewal-state.json').read_text());r=n['lastRetirement']
+                          def dg(v):return hashlib.sha256(json.dumps(v,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
+                          assert r['priorStateDigest']==dg(old) and r['diagnosticsDigest']==diagnosticDigest and r['observationDigest']==dg(current)
+                          assert r['sourceRun']==old['parent']==n['parent'] and r['protocolDigest']==p['protocolDigest']
+                          assert n['realEUR']==0 and n['certified'] is False and n['lastQualified']==0 and n['status'] in ('READY','WAIT_FRESH_DATA')
+                          assert n['auditedPolicies']==old['auditedPolicies'] and n['nextHop']==old['nextHop']
+                          assert get('renewal-state.json')['sha']==m['stateBlob'] and get('control.json')['sha']==m['controlBlob']
+                          put(folder+'retirement-'+rid+'.json',{'record':r,'priorStateBlob':m['stateBlob'],'diagnosticsBlob':ab,'nextStateDigest':dg(n)})
+                          put('renewal-state.json',n,m['stateBlob'])
+                          with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('resume='+str(n['status']=='READY').lower()+'\n')
+                          print('CVP_PROSPECTIVE_CANDIDATE_RETIRED')
           except Exception:raise SystemExit('CVP_PROSPECTIVE_PERSIST_BLOCKED') from None
           PY
       - name: Remove private temporary files
@@ -180,6 +193,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 6
     environment: private-ledger-bridge
+    outputs:
+      resume: ${{ steps.persist.outputs.resume }}
     env:
       CVP_STAGE: audit
       CVP_RUN: ${{ github.run_id }}
@@ -214,7 +229,7 @@ jobs:
                   assert len(raw)<2000000 and x['sha']==hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
                   if dest:(d/dest).write_bytes(raw)
                   return x['sha']
-              hashes={'composition.py':('finance_epoch.py','bbb1b1159792b147c8bf080fcac68f6d6e3d2175'),'finance_goal_handoff.py':('finance_goal_handoff.py','a341c409a322a569d788166648cdce251d3aab2f'),'finance_prospective.py':('finance_prospective.py','5e3aec99636c81380531c65f416fe287739ee67c'),'finance_prospective_audit.py':('finance_prospective_audit.py','d422df040c05a1d1f4afbff03053ec2867b4e754'),'external_prospective.py':('external_prospective.py','897c5b7bf8d45f97b01b529bf3f8e89e2073eae3')}
+              hashes={'composition.py':('finance_epoch.py','bbb1b1159792b147c8bf080fcac68f6d6e3d2175'),'finance_goal_handoff.py':('finance_goal_handoff.py','a341c409a322a569d788166648cdce251d3aab2f'),'finance_prospective.py':('finance_prospective.py','5e3aec99636c81380531c65f416fe287739ee67c'),'finance_prospective_audit.py':('finance_prospective_audit.py','d422df040c05a1d1f4afbff03053ec2867b4e754'),'external_prospective_v2.py':('external_prospective.py','62abbbcf34023d119936eb931aa5d6bd95e9be3c')}
               for p,(name,sha) in hashes.items():assert fetch(p,name)==sha
               state_blob=fetch('renewal-state.json','renewal-state.json');control_blob=fetch('control.json','control.json')
               s=json.loads((d/'renewal-state.json').read_text());c=json.loads((d/'control.json').read_text())
@@ -308,13 +323,39 @@ jobs:
                   else:
                       raw=get(name);assert json.loads(base64.b64decode(raw['content']))==current
                       q=json.loads((d/'diagnostics.json').read_text());assert q['realEUR']==0 and q['certified'] is False and q['protocolDigest']==p['protocolDigest']
+                      diagnosticDigest=hashlib.sha256(json.dumps(q,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
                       q.update(auditRun=rid,observationBlob=raw['sha'])
                       ab=put(folder+'audit-'+rid+'.json',q)
                       assert get('control.json')['sha']==m['controlBlob']
                       put(folder+'latest.json',dict(run=rid,observationBlob=raw['sha'],auditBlob=ab,certified=False,realEUR=0),m['pointerBlob'])
                       print('CVP_PROSPECTIVE_INDEPENDENT_AUDIT_PERSISTED')
+                      if (d/'retirement.json').exists():
+                          n=json.loads((d/'retirement.json').read_text());old=json.loads((d/'renewal-state.json').read_text());r=n['lastRetirement']
+                          def dg(v):return hashlib.sha256(json.dumps(v,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
+                          assert r['priorStateDigest']==dg(old) and r['diagnosticsDigest']==diagnosticDigest and r['observationDigest']==dg(current)
+                          assert r['sourceRun']==old['parent']==n['parent'] and r['protocolDigest']==p['protocolDigest']
+                          assert n['realEUR']==0 and n['certified'] is False and n['lastQualified']==0 and n['status'] in ('READY','WAIT_FRESH_DATA')
+                          assert n['auditedPolicies']==old['auditedPolicies'] and n['nextHop']==old['nextHop']
+                          assert get('renewal-state.json')['sha']==m['stateBlob'] and get('control.json')['sha']==m['controlBlob']
+                          put(folder+'retirement-'+rid+'.json',{'record':r,'priorStateBlob':m['stateBlob'],'diagnosticsBlob':ab,'nextStateDigest':dg(n)})
+                          put('renewal-state.json',n,m['stateBlob'])
+                          with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('resume='+str(n['status']=='READY').lower()+'\n')
+                          print('CVP_PROSPECTIVE_CANDIDATE_RETIRED')
           except Exception:raise SystemExit('CVP_PROSPECTIVE_PERSIST_BLOCKED') from None
           PY
       - name: Remove private temporary files
         if: always()
         run: rm -rf "$RUNNER_TEMP/cvp-prospective"
+  resume:
+    needs: audit
+    if: needs.audit.outputs.resume == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Resume remaining research after independently documented rejection
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run cvp-private-finance-renewal.yml --repo "$GITHUB_REPOSITORY" --ref public-feed-recursion-test
