@@ -100,25 +100,6 @@ jobs:
               now=dt.datetime.now(dt.timezone.utc)
               end=now.year*12+now.month-1-(1 if now.day<6 else 0)
               start=end-6;period=f'{start//12:04}-{start%12+1:02}'
-              if period<=s['period']:
-                  print('CVP_RENEWAL_WAIT_FRESH_DATA');out();raise SystemExit(0)
-              # Check all six symbols in the newest complete month before changing the checkpoint.
-              latest=start+5;month=f'{latest//12:04}-{latest%12+1:02}'
-              def available(sym):
-                  url=f'https://data.binance.vision/data/spot/monthly/klines/{sym}/4h/{sym}-4h-{month}.zip.CHECKSUM'
-                  try:
-                      with urllib.request.urlopen(url,timeout=15) as res:raw=res.read(2048).decode()
-                      return bool(re.match(r'^[a-fA-F0-9]{64}\s',raw))
-                  except Exception:return False
-              with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-                  ok=all(pool.map(available,('BTCUSDT','ETHUSDT','SOLUSDT','BNBUSDT','XRPUSDT','ADAUSDT')))
-              if not ok:
-                  print('CVP_RENEWAL_ARCHIVE_NOT_AVAILABLE');out();raise SystemExit(0)
-              archive='cohort-'+s['period']+'.json'
-              try:assert read(archive)[1]==s
-              except urllib.error.HTTPError as ex:
-                  if ex.code!=404:raise
-                  put(archive,s)
               # Public generic rank contains no private inputs. Freeze once per cohort; never execute its contents.
               priority=None
               try:
@@ -142,8 +123,28 @@ jobs:
                   assert run['path']=='.github/workflows/cvp-public-model-priority.yml'
                   assert public('/contents/.github/workflows/cvp-public-model-priority.yml?ref='+p['sourceCommit'])['sha']==p['sourceWorkflowBlob']
                   priority=p
-                  print('CVP_GENERIC_PRIORITY_FROZEN')
+                  print('CVP_GENERIC_PRIORITY_VERIFIED')
               except Exception:print('CVP_GENERIC_PRIORITY_FALLBACK')
+              if period<=s['period']:
+                  print('CVP_RENEWAL_WAIT_FRESH_DATA');out();raise SystemExit(0)
+              # Check all six symbols in the newest complete month before changing the checkpoint.
+              latest=start+5;month=f'{latest//12:04}-{latest%12+1:02}'
+              def available(sym):
+                  url=f'https://data.binance.vision/data/spot/monthly/klines/{sym}/4h/{sym}-4h-{month}.zip.CHECKSUM'
+                  try:
+                      with urllib.request.urlopen(url,timeout=15) as res:raw=res.read(2048).decode()
+                      return bool(re.match(r'^[a-fA-F0-9]{64}\s',raw))
+                  except Exception:return False
+              with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                  ok=all(pool.map(available,('BTCUSDT','ETHUSDT','SOLUSDT','BNBUSDT','XRPUSDT','ADAUSDT')))
+              if not ok:
+                  print('CVP_RENEWAL_ARCHIVE_NOT_AVAILABLE');out();raise SystemExit(0)
+              archive='cohort-'+s['period']+'.json'
+              try:assert read(archive)[1]==s
+              except urllib.error.HTTPError as ex:
+                  if ex.code!=404:raise
+                  put(archive,s)
+              if priority is not None:print('CVP_GENERIC_PRIORITY_FROZEN')
               n={**s,'modelPriority':priority,'period':period,'previousPeriod':s['period'],'priorAuditedPolicies':s['auditedPolicies'],'cohortAuditedPolicies':0,'nextHop':1,'frontierHistory':[],'compositionHistory':[],'status':'READY','cohortScope':'HISTORICAL_ROLLING_OVERLAP_NOT_UNSEEN','previousStateBlob':sh,'lastQualified':0}
               assert read('control.json')[0]==ch
               put('renewal-state.json',n,sh)
