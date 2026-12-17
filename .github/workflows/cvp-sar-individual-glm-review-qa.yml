@@ -1,0 +1,98 @@
+name: OMEGA SAR individual GLM review contract QA
+on:
+  push:
+    branches: [public-feed-recursion-test]
+    paths: ['.github/workflows/cvp-sar-individual-glm-review-qa.yml']
+permissions:
+  contents: read
+jobs:
+  qualify:
+    if: github.repository == 'dvd2pe/actions-probe' && github.ref == 'refs/heads/public-feed-recursion-test' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: cvp-sar-individual-glm-review-qa
+      cancel-in-progress: false
+    environment: private-ledger-bridge
+    steps:
+      - name: Fetch exact pinned inputs through existing private bridge
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,hashlib,json,os,pathlib,urllib.request,urllib.parse
+          try:
+              c=json.loads(os.environ["BRIDGE_CONFIG"])
+              repo,ref,ledger=[c[k] for k in ("repo","ref","ledger")]
+              assert repo=="DavideIT/ai-operations-hub" and ref=="lab/cvp-finance" and ledger=="cvp-finance/GVP_STATUS.json"
+              root=ledger.rsplit("/",1)[0]+"/evidence/compute-relay/decentralized-omega-v1/"
+              d=pathlib.Path(os.environ["RUNNER_TEMP"])/"cvp-sar-glm-qa";d.mkdir(mode=0o700)
+              h={"Authorization":"Bearer "+os.environ["BRIDGE_TOKEN"],"Accept":"application/vnd.github+json","User-Agent":"cvp-private-qa"}
+              def read(path):
+                  url="https://api.github.com/repos/"+repo+"/contents/"+urllib.parse.quote(root+path,safe="/")+"?ref="+urllib.parse.quote(ref,safe="")
+                  with urllib.request.urlopen(urllib.request.Request(url,headers=h),timeout=25) as f:q=json.load(f)
+                  raw=base64.b64decode(q["content"]);assert q["sha"]==hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest()
+                  return raw,q["sha"]
+              pins={
+                  "individual_glm_review.py":("instances/sar/individual_glm_review.py","20473b0ea12a2c4f8d9fb857c8590a9774c67eec"),
+                  "ledger.json":("instances/sar/ledger.json","47c411817e7420a5ed86e32e8f5aa27dbc174cea"),
+                  "steering.json":("instances/sar/steering.json","ed5a3de6a1a31e603a3f6951bc5104612c6ab784"),
+                  "request.json":("instances/sar/director-diagnostic-request-v1.json","7de142f806358fb355b886c5332bdcb5397aac88")}
+              for dest,(src,expected) in pins.items():
+                  raw,actual=read(src);assert actual==expected
+                  (d/dest).write_bytes(raw)
+              print("CVP_SAR_GLM_QA_PINS_PASS")
+          except Exception:raise SystemExit("CVP_SAR_GLM_QA_INPUT_BLOCKED") from None
+          PY
+      - name: Run independent SAR contract qualification without credentials
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json,os,pathlib,subprocess
+          d=pathlib.Path(os.environ["RUNNER_TEMP"])/"cvp-sar-glm-qa"
+          env={"PATH":os.environ["PATH"],"HOME":str(d),"PYTHONNOUSERSITE":"1"}
+          p=subprocess.run(["python3","-I","individual_glm_review.py"],cwd=d,env=env,capture_output=True,timeout=30)
+          if p.returncode:raise SystemExit("CVP_SAR_GLM_QA_TEST_FAILED")
+          r=json.loads((d/"result.json").read_text())
+          assert r=={"tests":12,"passed":12,"liveModelCalls":0,"scope":"MOCK_REVIEW_ONLY","dispatch":False}
+          print("CVP_SAR_GLM_QA_12_PASS")
+          PY
+      - name: Independently replay and store private evidence
+        env:
+          BRIDGE_TOKEN: ${{ secrets.CVP_BRIDGE_TOKEN }}
+          BRIDGE_CONFIG: ${{ secrets.CVP_BRIDGE_CONFIG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64,json,os,pathlib,subprocess,urllib.request,urllib.parse,urllib.error,time
+          try:
+              d=pathlib.Path(os.environ["RUNNER_TEMP"])/"cvp-sar-glm-qa"
+              env={"PATH":os.environ["PATH"],"HOME":str(d),"PYTHONNOUSERSITE":"1"}
+              before=(d/"result.json").read_bytes()
+              p=subprocess.run(["python3","-I","individual_glm_review.py"],cwd=d,env=env,capture_output=True,timeout=30)
+              assert p.returncode==0 and before==(d/"result.json").read_bytes()
+              c=json.loads(os.environ["BRIDGE_CONFIG"]);repo,ref,ledger=[c[k] for k in ("repo","ref","ledger")]
+              assert repo=="DavideIT/ai-operations-hub" and ref=="lab/cvp-finance" and ledger=="cvp-finance/GVP_STATUS.json"
+              root=ledger.rsplit("/",1)[0]+"/evidence/compute-relay/decentralized-omega-v1/instances/sar/"
+              receipt={"schema":"CVP_SAR_INDIVIDUAL_GLM_CONTRACT_QA_V1","run":os.environ["GITHUB_RUN_ID"],"commit":os.environ["GITHUB_SHA"],"result":json.loads(before),"replayEqual":True,"adapterBlob":"20473b0ea12a2c4f8d9fb857c8590a9774c67eec","ledgerBlob":"47c411817e7420a5ed86e32e8f5aa27dbc174cea","steeringBlob":"ed5a3de6a1a31e603a3f6951bc5104612c6ab784","requestBlob":"7de142f806358fb355b886c5332bdcb5397aac88","gpuStarted":False,"liveTransportQualified":False,"productionCertified":False}
+              raw=json.dumps(receipt,sort_keys=True,allow_nan=False).encode()
+              url="https://api.github.com/repos/"+repo+"/contents/"+urllib.parse.quote(root+"individual-glm-audit-"+receipt["run"]+".json",safe="/")
+              h={"Authorization":"Bearer "+os.environ["BRIDGE_TOKEN"],"Accept":"application/vnd.github+json","User-Agent":"cvp-private-qa"}
+              body={"message":"[skip ci] SAR individual GLM contract QA receipt","branch":ref,"content":base64.b64encode(raw).decode()}
+              for i in range(5):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url,data=json.dumps(body).encode(),headers=h,method="PUT"),timeout=25) as f:json.load(f)
+                      break
+                  except urllib.error.HTTPError as e:
+                      if e.code not in (409,422):raise
+                      time.sleep(.5*(i+1))
+              with urllib.request.urlopen(urllib.request.Request(url+"?ref="+urllib.parse.quote(ref,safe=""),headers=h),timeout=25) as f:q=json.load(f)
+              assert base64.b64decode(q["content"])==raw
+              print("CVP_SAR_GLM_QA_PRIVATE_RECEIPT_VERIFIED")
+          except Exception:raise SystemExit("CVP_SAR_GLM_QA_PERSIST_BLOCKED") from None
+          PY
+      - name: Remove private transient inputs
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/cvp-sar-glm-qa"
